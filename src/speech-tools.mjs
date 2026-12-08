@@ -1350,8 +1350,9 @@ export class SpeechTools {
         modelDir: String(stt.modelDir || '').trim(),
         device: String(stt.device || '').trim() || 'auto',
         computeType: String(stt.computeType || '').trim() || 'auto',
-        language: String(stt.language || '').trim(),
-        initialPrompt: String(stt.initialPrompt || '').trim()
+        // A paired device using this one's model sends its own language and prompt.
+        language: String((options?.language ?? stt.language) || '').trim(),
+        initialPrompt: String((options?.initialPrompt ?? stt.initialPrompt) || '').trim()
       }, {
         signal: options?.signal || null,
         timeoutMs

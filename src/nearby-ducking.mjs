@@ -5,6 +5,31 @@ import os from 'node:os'
 const PROTOCOL = 'dictray.nearby-ducking'
 const VERSION = 1
 const BROADCAST_HOST = '255.255.255.255'
+// Signed messages older or newer than this are dropped, and each one is
+// accepted once; generous, since peer clocks are only roughly in sync.
+const MAX_MESSAGE_AGE_MS = 5 * 60 * 1000
+
+// 255.255.255.255 leaves through one interface only on multi-homed Windows
+// machines, and macOS does not loop it back locally; each IPv4 interface's
+// directed broadcast covers both. Receivers may see a message twice, which
+// every handler tolerates.
+function defaultBroadcastHosts() {
+  const hosts = new Set([BROADCAST_HOST])
+  for (const addresses of Object.values(os.networkInterfaces())) {
+    for (const entry of addresses || []) {
+      if (entry.family !== 'IPv4' || entry.internal || !entry.netmask) {
+        continue
+      }
+      const ip = entry.address.split('.').map(Number)
+      const mask = entry.netmask.split('.').map(Number)
+      if (ip.length !== 4 || mask.length !== 4 || mask.some((part) => !Number.isInteger(part))) {
+        continue
+      }
+      hosts.add(ip.map((part, index) => (part | (~mask[index] & 255)) & 255).join('.'))
+    }
+  }
+  return [...hosts]
+}
 
 function nowMs() {
   return Date.now()
@@ -47,7 +72,10 @@ function signingPayload(message) {
     deviceId: message.deviceId,
     deviceName: message.deviceName,
     ts: message.ts,
-    level: message.level
+    level: message.level,
+    // Only presence messages carry it; JSON.stringify drops it when undefined,
+    // so ducking signatures stay compatible with older peers.
+    inferencePort: message.inferencePort
   })
 }
 
@@ -78,6 +106,10 @@ function normalizeConfig(config = {}) {
     allowUnsigned: config?.allowUnsigned === true,
     heartbeatIntervalMs: normalizeInterval(config?.heartbeatIntervalMs, 3000, 1000),
     staleTimeoutMs: normalizeInterval(config?.staleTimeoutMs, 12000, 3000),
+    // Where broadcasts go: the limited broadcast plus each interface's own.
+    broadcastHosts: Array.isArray(config?.broadcastHosts) && config.broadcastHosts.length
+      ? config.broadcastHosts.map((host) => String(host || '').trim()).filter(Boolean)
+      : defaultBroadcastHosts(),
     deviceId: String(config?.deviceId || '').trim() || randomId(),
     deviceName: String(config?.deviceName || os.hostname() || 'DicTray').trim() || 'DicTray'
   }
@@ -90,6 +122,7 @@ export class NearbyDuckingService {
     onRemoteStart = async () => {},
     onRemoteHeartbeat = async () => {},
     onRemoteStop = async () => {},
+    onRemotePresence = async () => {},
     onPairingComplete = async () => {},
     onPairingEvent = async () => {},
     logger = () => {}
@@ -99,6 +132,7 @@ export class NearbyDuckingService {
     this.onRemoteStart = onRemoteStart
     this.onRemoteHeartbeat = onRemoteHeartbeat
     this.onRemoteStop = onRemoteStop
+    this.onRemotePresence = onRemotePresence
     this.onPairingComplete = onPairingComplete
     this.onPairingEvent = onPairingEvent
     this.logger = logger
@@ -107,6 +141,8 @@ export class NearbyDuckingService {
     this.heartbeatTimer = null
     this.pendingHostPairing = null
     this.pendingJoinPairing = null
+    this.completedHostPairing = null
+    this.seenMessages = new Map()
     this.pairingOffers = new Map()
     this.started = false
   }
@@ -206,6 +242,26 @@ export class NearbyDuckingService {
     this.activeEventId = ''
   }
 
+  // Tells paired devices what this one offers (today: a shared speech model).
+  sendPresence({ inferencePort } = {}) {
+    if (!this.socket || !this.config.enabled || !this.config.sharedSecret) {
+      return
+    }
+    const message = {
+      protocol: PROTOCOL,
+      version: VERSION,
+      type: 'presence',
+      eventId: randomId(),
+      deviceId: this.config.deviceId,
+      deviceName: this.config.deviceName,
+      ts: nowMs(),
+      level: 0,
+      inferencePort: Number(inferencePort) || 0
+    }
+    message.signature = signMessage(message, this.config.sharedSecret)
+    this.sendRaw(message)
+  }
+
   beginPairingHost({ ttlMs = 120000 } = {}) {
     if (!this.socket) {
       throw new Error('Nearby ducking is not listening yet.')
@@ -262,6 +318,9 @@ export class NearbyDuckingService {
         publicKey,
         resolve,
         reject,
+        retryTimer: setInterval(() => {
+          this.sendPairRequestsForKnownOffers()
+        }, 1000),
         expiryTimer: setTimeout(() => {
           this.clearJoinPairing()
           this.reportPairingEvent('join-timeout')
@@ -287,6 +346,9 @@ export class NearbyDuckingService {
   clearJoinPairing() {
     const pairing = this.pendingJoinPairing
     this.pendingJoinPairing = null
+    if (pairing?.retryTimer) {
+      clearInterval(pairing.retryTimer)
+    }
     if (pairing?.expiryTimer) {
       clearTimeout(pairing.expiryTimer)
     }
@@ -326,11 +388,7 @@ export class NearbyDuckingService {
       message.signature = signature
     }
     const buffer = Buffer.from(JSON.stringify(message))
-    this.socket.send(buffer, 0, buffer.length, this.config.port, BROADCAST_HOST, (error) => {
-      if (error) {
-        this.logger(`[dictray] Nearby ducking send failed: ${error?.message || error}`)
-      }
-    })
+    this.broadcast(buffer)
   }
 
   broadcastPairingOffer() {
@@ -352,16 +410,22 @@ export class NearbyDuckingService {
     })
   }
 
+  broadcast(buffer) {
+    for (const host of this.config.broadcastHosts) {
+      this.socket.send(buffer, 0, buffer.length, this.config.port, host, (error) => {
+        if (error) {
+          this.logger(`[dictray] Nearby ducking send failed: ${error?.message || error}`)
+        }
+      })
+    }
+  }
+
   sendRaw(message) {
     if (!this.socket) {
       return
     }
     const buffer = Buffer.from(JSON.stringify(message))
-    this.socket.send(buffer, 0, buffer.length, this.config.port, BROADCAST_HOST, (error) => {
-      if (error) {
-        this.logger(`[dictray] Nearby ducking send failed: ${error?.message || error}`)
-      }
-    })
+    this.broadcast(buffer)
   }
 
   async handleMessage(buffer, remote) {
@@ -403,6 +467,16 @@ export class NearbyDuckingService {
       case 'stop':
         await this.onRemoteStop(event)
         return
+      case 'presence':
+        // Presence must be signed: it tells us where to send audio.
+        if (!this.config.sharedSecret) {
+          return
+        }
+        await this.onRemotePresence({
+          ...event,
+          inferencePort: Number(message.inferencePort) || 0
+        })
+        return
       default:
         return
     }
@@ -424,7 +498,38 @@ export class NearbyDuckingService {
       return this.config.allowUnsigned && !message.signature
     }
 
-    return signaturesMatch(signMessage(message, secret), message.signature)
+    if (!signaturesMatch(signMessage(message, secret), message.signature)) {
+      return false
+    }
+    const ts = Number(message.ts)
+    if (!Number.isFinite(ts) || Math.abs(nowMs() - ts) > MAX_MESSAGE_AGE_MS) {
+      return false
+    }
+    // Copies arrive through several broadcast addresses, and a recorded
+    // message can be replayed by anyone on the LAN: handle each one once.
+    return this.firstSighting(`${message.type}|${message.deviceId}|${message.eventId}|${ts}`)
+  }
+
+  firstSighting(key) {
+    const now = nowMs()
+    if (this.seenMessages.size > 512) {
+      for (const [seenKey, seenAt] of this.seenMessages) {
+        if (now - seenAt > MAX_MESSAGE_AGE_MS * 2) {
+          this.seenMessages.delete(seenKey)
+        }
+      }
+    }
+    if (this.seenMessages.has(key)) {
+      return false
+    }
+    this.seenMessages.set(key, now)
+    return true
+  }
+
+  // Takes the secret from a pairing that just completed without restarting
+  // the socket, so a resend of the pairing accept still goes out.
+  adoptSharedSecret(sharedSecret) {
+    this.config.sharedSecret = String(sharedSecret || '').trim()
   }
 
   isPairingMessage(message) {
@@ -519,6 +624,14 @@ export class NearbyDuckingService {
     const pairingId = String(message?.pairingId || '').trim()
     const joinDeviceId = String(message?.deviceId || '').trim()
     const joinPublicKey = String(message?.publicKey || '').trim()
+    const completed = this.completedHostPairing
+    if (completed && completed.expiresAt > nowMs()
+      && completed.pairingId === pairingId
+      && completed.joinDeviceId === joinDeviceId
+      && completed.joinPublicKey === joinPublicKey) {
+      this.sendRaw(completed.acceptMessage)
+      return
+    }
     if (!pairing || pairing.expiresAt <= nowMs() || pairingId !== pairing.pairingId || !joinDeviceId || !joinPublicKey) {
       return
     }
@@ -553,7 +666,7 @@ export class NearbyDuckingService {
       hostPublicKey: pairing.publicKey,
       joinPublicKey
     })
-    this.sendRaw({
+    const acceptMessage = {
       protocol: PROTOCOL,
       version: VERSION,
       type: 'pair-accept',
@@ -564,7 +677,18 @@ export class NearbyDuckingService {
       publicKey: pairing.publicKey,
       proof: acceptProof,
       ts: nowMs()
-    })
+    }
+    this.completedHostPairing = {
+      pairingId,
+      joinDeviceId,
+      joinPublicKey,
+      acceptMessage,
+      expiresAt: nowMs() + 60000
+    }
+    this.sendRaw(acceptMessage)
+    for (const delayMs of [300, 1000]) {
+      setTimeout(() => this.sendRaw(acceptMessage), delayMs).unref?.()
+    }
     this.reportPairingEvent('accept-sent', {
       pairingId,
       peerDeviceId: joinDeviceId,

@@ -48,9 +48,15 @@ export class MacosSystemVolumeBridge {
       'set volumeSettings to get volume settings',
       'return (output volume of volumeSettings as text) & linefeed & (output muted of volumeSettings as text)'
     ])
-    const [volumeLine = '0', mutedLine = 'false'] = stdout.split(/\r?\n/)
+    const [volumeLine = '', mutedLine = 'false'] = stdout.split(/\r?\n/)
+    const percent = Number(String(volumeLine).trim())
+    // HDMI, DisplayPort, AirPlay and some USB DACs have no software volume:
+    // AppleScript answers "missing value", which must not read as 0%.
+    if (!String(volumeLine).trim() || !Number.isFinite(percent)) {
+      throw new Error('The current macOS output device has no adjustable volume.')
+    }
     return {
-      level: clampUnitInterval((Number(volumeLine) || 0) / 100),
+      level: clampUnitInterval(percent / 100),
       muted: parseBoolean(mutedLine)
     }
   }
