@@ -5,7 +5,7 @@ import path from 'node:path'
 import readline from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import os from 'node:os'
-import { isLinuxHeadlessHost, isWindowsHeadlessHost, loadHostRuntime } from '../src/host-runtime.mjs'
+import { isLinuxHeadlessHost, isWindowsHeadlessHost, loadHostRuntime, macosConfigHome } from '../src/host-runtime.mjs'
 import { loadConfig, normalizeRewriteProviderId } from '../src/config.mjs'
 import { createCaptureBridge } from '../src/capture-bridge.mjs'
 import { createEarconPlayer } from '../src/earcon-player.mjs'
@@ -114,15 +114,15 @@ const LINUX_INPUT_SOURCE_COMMAND_PATH = path.join(LINUX_NATIVE_UI_DIR, 'input-so
 const LINUX_ONBOARDING_STATE_PATH = path.join(LINUX_NATIVE_UI_DIR, 'onboarding-state.json')
 const LINUX_ONBOARDING_COMMAND_PATH = path.join(LINUX_NATIVE_UI_DIR, 'onboarding-command.json')
 const LINUX_NATIVE_UI_POLL_INTERVAL_MS = 220
-const MACOS_MENU_DIR = path.join(os.homedir(), 'Library', 'Application Support', 'DicTray', 'menu')
+const MACOS_MENU_DIR = path.join(macosConfigHome(), 'menu')
 const MACOS_MENU_STATE_PATH = path.join(MACOS_MENU_DIR, 'status.json')
 const MACOS_MENU_COMMAND_PATH = path.join(MACOS_MENU_DIR, 'command.json')
 const MACOS_MENU_HELPER = path.join(__dirname, '..', 'scripts', 'macos-menu-bar')
-const MACOS_ONBOARDING_DIR = path.join(os.homedir(), 'Library', 'Application Support', 'DicTray', 'onboarding')
+const MACOS_ONBOARDING_DIR = path.join(macosConfigHome(), 'onboarding')
 const MACOS_ONBOARDING_STATE_PATH = path.join(MACOS_ONBOARDING_DIR, 'status.json')
 const MACOS_ONBOARDING_COMMAND_PATH = path.join(MACOS_ONBOARDING_DIR, 'command.json')
 const MACOS_ONBOARDING_HELPER = path.join(__dirname, '..', 'scripts', 'macos-onboarding')
-const MACOS_OVERLAY_DIR = path.join(os.homedir(), 'Library', 'Application Support', 'DicTray', 'overlay')
+const MACOS_OVERLAY_DIR = path.join(macosConfigHome(), 'overlay')
 const MACOS_OVERLAY_STATE_PATH = path.join(MACOS_OVERLAY_DIR, 'status.json')
 const MACOS_OVERLAY_HELPER = path.join(__dirname, '..', 'scripts', 'macos-voice-overlay')
 const MACOS_MENU_POLL_INTERVAL_MS = 500

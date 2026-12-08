@@ -21,8 +21,10 @@ function macosAppSupportHome() {
   return path.join(os.homedir(), 'Library', 'Application Support')
 }
 
-function macosConfigHome() {
-  return path.join(macosAppSupportHome(), 'DicTray')
+// DICTRAY_MACOS_HOME moves the lock and the menu, onboarding and overlay
+// folders, so a development copy can run beside an installed DicTray.app.
+export function macosConfigHome() {
+  return String(process.env.DICTRAY_MACOS_HOME || '').trim() || path.join(macosAppSupportHome(), 'DicTray')
 }
 
 function macosHeadlessLockPath() {
