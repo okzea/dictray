@@ -108,3 +108,17 @@ test('the client forgets a host whose announcements stopped', () => {
   client.host.seenAt -= 2000
   assert.equal(client.isAvailable(), false)
 })
+
+test('health answers quickly even while the host model is busy', async () => {
+  const { server, port } = await startServer({
+    health: () => new Promise(() => {})
+  })
+  try {
+    const started = Date.now()
+    const health = await clientFor(port).health()
+    assert.equal(health.ok, true)
+    assert.ok(Date.now() - started < 2900)
+  } finally {
+    await server.dispose()
+  }
+})

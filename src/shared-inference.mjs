@@ -15,6 +15,9 @@ const PROTOCOL = 'dictray.shared-inference.v1'
 const MAX_CLOCK_SKEW_MS = 120000
 const MAX_AUDIO_BYTES = 64 * 1024 * 1024
 const MAX_META_BYTES = 64 * 1024
+// Health answers within this even when the model is busy or loading, so a
+// client deciding whether to use the host is never stuck behind a dictation.
+const HEALTH_ANSWER_MS = 1500
 
 export function deriveSharedInferenceKey(sharedSecret) {
   const secret = String(sharedSecret || '').trim()
@@ -187,8 +190,12 @@ export class SharedInferenceServer {
     })
 
     try {
+      this.logger(`[dictray] Shared inference ${String(meta.action || '?')} request from ${String(meta.deviceName || 'a paired device')} (${request.socket?.remoteAddress || '?'}).`)
       if (meta.action === 'health') {
-        const health = await this.health()
+        const health = await Promise.race([
+          Promise.resolve(this.health()).catch((error) => ({ ok: false, error: String(error?.message || error) })),
+          new Promise((resolve) => setTimeout(() => resolve({ ok: true, slow: true }), HEALTH_ANSWER_MS).unref?.())
+        ])
         this.reply(response, 200, {
           ok: Boolean(health?.ok),
           deviceName: this.deviceName,
