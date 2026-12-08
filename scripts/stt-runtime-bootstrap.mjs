@@ -572,7 +572,8 @@ export async function ensureBundledSttRuntime(options = {}) {
     const scripts = [
       'faster_whisper_cli.py',
       'faster_whisper_worker.py',
-      'faster_whisper_daemon.py'
+      'faster_whisper_daemon.py',
+      'dictray_cuda.py'
     ]
 
     for (const scriptName of scripts) {

@@ -2,16 +2,21 @@
 //
 //   node scripts/build-windows-package.mjs --dir       stage dist/DicTray-windows-x64
 //   node scripts/build-windows-package.mjs --archive   also produce the .zip
+//   ... --with-cuda   ship cuBLAS/cuDNN inside the package (see below)
 //
-// The bundled CUDA libraries are deliberately left out. They are roughly 2 GB,
-// which alone exceeds the 2 GB GitHub release asset limit, and they are useless
-// on machines without an NVIDIA GPU. `pnpm gpu:setup` installs them on demand.
+// The CUDA libraries are left out by default. They are roughly 1.3 GB, which
+// pushes the zip past the 2 GB GitHub release asset limit, and they are useless
+// on machines without an NVIDIA GPU. On an NVIDIA machine the tray reports the
+// GPU as unavailable and offers "Enable GPU Acceleration", which downloads them
+// into a per-user folder (src/gpu-acceleration.mjs). --with-cuda is for builds
+// handed out another way, to a GPU machine with no internet access.
 
 import { existsSync } from 'node:fs'
 import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { CUDA_PACKAGES } from '../src/gpu-acceleration.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const rootDir = path.resolve(__dirname, '..')
@@ -20,7 +25,7 @@ const bundleRuntimeScript = path.join(rootDir, 'scripts', 'prepare-bundled-runti
 const bundledRuntimeRoot = path.join(rootDir, 'build', 'bundled-runtime')
 const packageName = 'DicTray-windows-x64'
 
-// Installed post-hoc by scripts/setup-gpu-acceleration.mjs.
+// Installed on demand, or by --with-cuda.
 const EXCLUDED_RUNTIME_DIRS = new Set(['nvidia'])
 
 const HELPER_PROJECTS = [
@@ -61,6 +66,7 @@ function parseArgs(argv = process.argv.slice(2)) {
   return {
     archive: argv.includes('--archive'),
     dirOnly: argv.includes('--dir'),
+    withCuda: argv.includes('--with-cuda'),
     skipRuntime: argv.includes('--skip-runtime')
   }
 }
@@ -96,7 +102,13 @@ async function copyRuntimeWithoutCuda(source, destination) {
   })
 }
 
-async function stagePackage(outputDir, version, { skipRuntime = false } = {}) {
+async function installCudaIntoPackage(resourcesDir) {
+  const pythonBin = path.join(resourcesDir, 'runtime', 'stt', 'python', 'python.exe')
+  log(`Installing ${CUDA_PACKAGES.join(', ')} into the packaged runtime (--with-cuda).`)
+  await run(pythonBin, ['-m', 'pip', 'install', '--no-input', '--disable-pip-version-check', ...CUDA_PACKAGES])
+}
+
+async function stagePackage(outputDir, version, { skipRuntime = false, withCuda = false } = {}) {
   const resourcesDir = path.join(outputDir, 'resources')
   const appDir = path.join(resourcesDir, 'app')
 
@@ -135,6 +147,9 @@ async function stagePackage(outputDir, version, { skipRuntime = false } = {}) {
 
   log('Copying bundled runtime (excluding CUDA libraries).')
   await copyRuntimeWithoutCuda(bundledRuntimeRoot, path.join(resourcesDir, 'runtime'))
+  if (withCuda) {
+    await installCudaIntoPackage(resourcesDir)
+  }
 
   log('Copying Node runtime.')
   await mkdir(path.join(resourcesDir, 'node'), { recursive: true })
@@ -147,7 +162,9 @@ async function stagePackage(outputDir, version, { skipRuntime = false } = {}) {
     platform: 'win32',
     launcher: 'DicTray.cmd',
     resourcesDir: 'resources',
-    gpuSupport: 'run "resources\\node\\node.exe resources\\app\\scripts\\setup-gpu-acceleration.mjs" to enable CUDA'
+    gpuSupport: withCuda
+      ? 'CUDA libraries bundled'
+      : 'NVIDIA GPU: tray menu > Speech to Text Device > Enable GPU Acceleration, or run resources\\node\\node.exe resources\\app\\scripts\\setup-gpu-acceleration.mjs'
   }, null, 2)}
 `, 'utf8')
 }
@@ -175,7 +192,7 @@ async function main() {
   const version = await readPackageVersion()
   const outputDir = path.join(distRoot, packageName)
   await mkdir(distRoot, { recursive: true })
-  await stagePackage(outputDir, version, { skipRuntime: args.skipRuntime })
+  await stagePackage(outputDir, version, { skipRuntime: args.skipRuntime, withCuda: args.withCuda })
 
   if (!args.dirOnly || args.archive) {
     await createArchive(outputDir)

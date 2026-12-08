@@ -6,6 +6,10 @@ import sys
 import tempfile
 import wave
 
+import dictray_cuda
+
+dictray_cuda.register_library_dirs()
+
 try:
     import ctranslate2
 except Exception:  # pragma: no cover - optional import surface
@@ -36,12 +40,24 @@ def cuda_device_count() -> int:
         return 0
 
 
+_CUDA_LIBRARY_PROBE = None
+
+
+def cuda_libraries_missing() -> str:
+    # Keep "auto" off a GPU whose cuBLAS/cuDNN cannot load: that fails, or
+    # hangs, at inference time rather than at model load.
+    global _CUDA_LIBRARY_PROBE
+    if _CUDA_LIBRARY_PROBE is None:
+        _CUDA_LIBRARY_PROBE = dictray_cuda.probe_runtime_libraries()
+    return _CUDA_LIBRARY_PROBE
+
+
 def normalize_device(value: str) -> str:
     requested = (value or "auto").strip().lower()
     if requested == "gpu":
         requested = "cuda"
     if requested == "auto":
-        return "cuda" if cuda_device_count() > 0 else "cpu"
+        return "cuda" if cuda_device_count() > 0 and not cuda_libraries_missing() else "cpu"
     if requested not in {"cpu", "cuda"}:
         raise ValueError("device must be one of: auto, cpu, cuda")
     if requested == "cuda" and cuda_device_count() <= 0:

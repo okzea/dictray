@@ -74,6 +74,15 @@ async function main() {
 
   await run(process.execPath, [path.join(rootDir, 'scripts', 'check-stt-preferences.mjs')])
   await run(process.execPath, [path.join(rootDir, 'scripts', 'check-control-pipe.mjs')])
+  await run(process.execPath, [path.join(rootDir, 'scripts', 'check-gpu-acceleration.mjs')])
+
+  // python3 is a Store stub on Windows, so try both names by running them.
+  const python = ['python3', 'python'].find((name) => spawnSync(name, ['--version'], { stdio: 'ignore' }).status === 0)
+  if (python) {
+    await run(python, [path.join(rootDir, 'scripts', 'check_dictray_cuda.py')])
+  } else {
+    log('No Python found, skipping the dictray_cuda checks.')
+  }
 
   if (process.platform === 'darwin' && hasCommand('swiftc')) {
     await run('swiftc', ['-typecheck', path.join(rootDir, 'scripts', 'macos-hotkey-hook.swift')])

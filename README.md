@@ -120,13 +120,21 @@ platforms on their own runners and publishes the artifacts to a GitHub release:
 git tag v0.2.0 && git push origin v0.2.0
 ```
 
-The CUDA libraries are excluded from every package. They are around 2 GB, which
-alone exceeds the 2 GB GitHub release asset limit, and they are of no use without
-an NVIDIA GPU. Users enable GPU acceleration after installing:
+The CUDA libraries (cuBLAS and cuDNN: a 1.3 GB download, 2 GB on disk) are excluded from every
+package: they push the zip past the 2 GB GitHub release asset limit and are of
+no use without an NVIDIA GPU. On an NVIDIA machine without them, `auto` runs on
+the CPU and the tray says so: **Speech to Text Device: CPU (GPU unavailable)**.
+That submenu offers **Enable GPU Acceleration**, which downloads them with the
+bundled Python's pip into a per-user folder (`%LOCALAPPDATA%\DicTray\cuda12`,
+`~/.local/share/dictray/cuda12`), so they survive unzipping a newer release, and
+restarts the speech engine on the GPU. The same install from a shell:
 
 ```bash
 node scripts/setup-gpu-acceleration.mjs
 ```
+
+For a GPU machine without internet access, `node scripts/build-windows-package.mjs
+--archive --with-cuda` ships the libraries inside the package instead.
 
 Speech models download on first use rather than shipping in the package.
 

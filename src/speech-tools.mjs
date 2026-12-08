@@ -6,6 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import readline from 'node:readline'
 import { promisify } from 'node:util'
+import { CUDA_LIBRARY_ROOT_ENV, cudaLibraryDirs, cudaLibraryRoot } from './gpu-acceleration.mjs'
 
 const execFileAsync = promisify(execFile)
 
@@ -133,7 +134,18 @@ async function resolveCudaLibraryDirs(env = process.env) {
 
 async function buildSpeechChildEnv(baseEnv = process.env) {
   const env = { ...baseEnv }
-  const extraLibDirs = await resolveCudaLibraryDirs(env)
+  // Where "Enable GPU Acceleration" installs cuBLAS/cuDNN; dictray_cuda.py
+  // computes the same default, this keeps both sides pointed at one folder.
+  const cudaRoot = cudaLibraryRoot(env)
+  if (cudaRoot && !String(env[CUDA_LIBRARY_ROOT_ENV] || '').trim()) {
+    env[CUDA_LIBRARY_ROOT_ENV] = cudaRoot
+  }
+  // Linux reads LD_LIBRARY_PATH only at process start, so the libraries
+  // "Enable GPU Acceleration" installed must be in the daemon's environment.
+  const extraLibDirs = [
+    ...(process.platform === 'linux' ? cudaLibraryDirs(cudaRoot, 'linux') : []),
+    ...await resolveCudaLibraryDirs(env)
+  ]
   if (!extraLibDirs.length) {
     return env
   }
@@ -951,6 +963,8 @@ export class SpeechTools {
             modelDir: String(payload.modelDir || stt.modelDir || '').trim(),
             device: String(payload.device || stt.device || '').trim(),
             computeType: String(payload.computeType || stt.computeType || '').trim(),
+            gpuUnavailableReason: String(payload.gpuUnavailableReason || '').trim(),
+            gpuUnavailableKind: String(payload.gpuUnavailableKind || '').trim(),
             error: ''
           }
           this._healthCacheAt = Date.now()
@@ -1178,7 +1192,10 @@ export class SpeechTools {
           ? result.payload.availableDevices.map((item) => String(item || '').trim()).filter(Boolean)
           : [],
         computeType: String(result.payload?.computeType || '').trim(),
-        model: String(result.payload?.model || '').trim()
+        model: String(result.payload?.model || '').trim(),
+        cudaDeviceCount: Number(result.payload?.cudaDeviceCount) || 0,
+        gpuUnavailableReason: String(result.payload?.gpuUnavailableReason || '').trim(),
+        gpuUnavailableKind: String(result.payload?.gpuUnavailableKind || '').trim()
       }
     } catch (error) {
       return {
@@ -1261,7 +1278,10 @@ export class SpeechTools {
           ? result.payload.availableDevices.map((item) => String(item || '').trim()).filter(Boolean)
           : [],
         computeType: String(result.payload?.computeType || '').trim(),
-        model: String(result.payload?.model || '').trim()
+        model: String(result.payload?.model || '').trim(),
+        cudaDeviceCount: Number(result.payload?.cudaDeviceCount) || 0,
+        gpuUnavailableReason: String(result.payload?.gpuUnavailableReason || '').trim(),
+        gpuUnavailableKind: String(result.payload?.gpuUnavailableKind || '').trim()
       }
     } catch (error) {
       return {
@@ -1301,6 +1321,8 @@ export class SpeechTools {
         modelDir: String(payload.modelDir || stt.local.modelDir || '').trim(),
         device: String(payload.device || stt.local.device || '').trim(),
         computeType: String(payload.computeType || stt.local.computeType || '').trim(),
+        gpuUnavailableReason: String(payload.gpuUnavailableReason || '').trim(),
+        gpuUnavailableKind: String(payload.gpuUnavailableKind || '').trim(),
         error: String(payload.error || '').trim()
       }
     } catch (error) {

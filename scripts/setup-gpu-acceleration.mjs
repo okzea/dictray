@@ -6,22 +6,24 @@
 //   node scripts/setup-gpu-acceleration.mjs           detect, install, verify
 //   node scripts/setup-gpu-acceleration.mjs --check    report only, change nothing
 //
-// Nothing is installed system-wide: the CUDA libraries land in the bundled
-// runtime's site-packages, so removing build/ removes them too.
+// Works from a dev checkout and from an unzipped release. Nothing is installed
+// system-wide: the libraries land in a per-user folder (see
+// src/gpu-acceleration.mjs) that the speech daemon finds on its own, the same
+// one the tray's "Enable GPU Acceleration" action installs into.
 
 import { spawn } from 'node:child_process'
-import { access, readFile, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
+import { CUDA_LIBRARY_ROOT_ENV, CUDA_PACKAGES, cudaLibraryRoot, installCudaLibraries } from '../src/gpu-acceleration.mjs'
+import { resolveBundledSttConfig } from '../src/runtime-paths.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const rootDir = path.resolve(__dirname, '..')
 const configPath = path.join(rootDir, 'dictation-tray.config.json')
 const speechPreferencesPath = path.join(rootDir, 'local', 'state', 'speech-preferences.json')
-
-// CTranslate2 4.x links against the CUDA 12 runtime and cuDNN 9.
-const CUDA_PACKAGES = ['nvidia-cublas-cu12', 'nvidia-cudnn-cu12']
 
 const checkOnly = process.argv.includes('--check')
 
@@ -29,10 +31,11 @@ function log(message) {
   console.log(`[gpu-setup] ${message}`)
 }
 
-function run(command, args, { capture = false } = {}) {
+function run(command, args, { capture = false, env = process.env } = {}) {
   return new Promise((resolve) => {
     const child = spawn(command, args, {
       cwd: rootDir,
+      env,
       stdio: capture ? ['ignore', 'pipe', 'pipe'] : ['ignore', 'inherit', 'inherit'],
       windowsHide: true
     })
@@ -47,33 +50,24 @@ function run(command, args, { capture = false } = {}) {
   })
 }
 
-function pythonExeName() {
-  return process.platform === 'win32' ? 'python.exe' : path.join('bin', 'python3')
-}
-
-// The active runtime under build/bundled-runtime is re-copied from
-// build/.bundled-python on every launch, so anything installed only into the
-// copy is wiped on the next start. Install into both.
-function bundledPythonPath() {
-  return path.join(rootDir, 'build', 'bundled-runtime', 'stt', 'python', pythonExeName())
-}
-
-function sourcePythonPath() {
-  return path.join(rootDir, 'build', '.bundled-python', pythonExeName())
-}
-
-async function existingPythons() {
-  const candidates = [sourcePythonPath(), bundledPythonPath()]
-  const found = []
-  for (const candidate of candidates) {
-    try {
-      await access(candidate)
-      found.push(candidate)
-    } catch {
-      // not present — skip
+// In an unzipped release this script lives in resources/app/scripts and the
+// runtime in resources/runtime; DicTray.cmd points the tray at it, but a hand
+// run of this script does not go through DicTray.cmd.
+function resolveSttRuntime() {
+  if (!process.env.DICTATION_TRAY_BUNDLED_RUNTIME_DIR) {
+    const packagedRuntime = path.resolve(rootDir, '..', 'runtime')
+    if (existsSync(path.join(packagedRuntime, 'stt', 'manifest.json'))) {
+      process.env.DICTATION_TRAY_BUNDLED_RUNTIME_DIR = packagedRuntime
     }
   }
-  return found
+  const bundled = resolveBundledSttConfig()
+  if (!bundled) {
+    return null
+  }
+  return {
+    pythonBin: bundled.pythonBin,
+    scriptsDir: path.dirname(bundled.daemonScript)
+  }
 }
 
 async function detectGpu() {
@@ -85,29 +79,22 @@ async function detectGpu() {
   return name ? { vendor: 'nvidia', name, driver } : { vendor: 'none' }
 }
 
-async function probeCuda(pythonBin, { runInference = true } = {}) {
-  // Mirrors _register_bundled_cuda_libraries() in faster_whisper_daemon.py:
-  // CTranslate2 finds cuBLAS/cuDNN via PATH, not os.add_dll_directory.
+async function probeCuda(runtime, { runInference = true } = {}) {
+  // Same library lookup as the speech daemon: scripts/dictray_cuda.py.
   const script = [
-    'import json, os, sysconfig',
-    '_root = os.path.join(sysconfig.get_paths().get("purelib") or "", "nvidia")',
-    '_sub = "bin" if os.name == "nt" else "lib"',
-    '_var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"',
-    '_dirs = []',
-    'if os.path.isdir(_root):',
-    '    for _entry in sorted(os.listdir(_root)):',
-    '        _d = os.path.join(_root, _entry, _sub)',
-    '        if os.path.isdir(_d):',
-    '            _dirs.append(_d)',
-    'if _dirs:',
-    '    os.environ[_var] = os.pathsep.join(_dirs + [os.environ.get(_var, "")])',
+    'import json, sys',
+    `sys.path.insert(0, ${JSON.stringify(runtime.scriptsDir)})`,
+    'import dictray_cuda',
+    '_dirs = dictray_cuda.register_library_dirs()',
     'out = {"cudaDevices": 0, "inference": False, "libraries": bool(_dirs), "error": ""}',
     'try:',
     '    import ctranslate2',
     '    out["cudaDevices"] = ctranslate2.get_cuda_device_count()',
     'except Exception as error:',
     '    out["error"] = str(error)',
-    'if out["cudaDevices"] > 0 and ' + (runInference ? 'True' : 'False') + ':',
+    'if out["cudaDevices"] > 0:',
+    '    out["error"] = out["error"] or dictray_cuda.probe_runtime_libraries()',
+    'if out["cudaDevices"] > 0 and not out["error"] and ' + (runInference ? 'True' : 'False') + ':',
     '    try:',
     '        import numpy as np',
     '        from faster_whisper import WhisperModel',
@@ -119,13 +106,17 @@ async function probeCuda(pythonBin, { runInference = true } = {}) {
     'print(json.dumps(out))'
   ].join('\n')
 
-  const result = await run(pythonBin, ['-c', script], { capture: true })
-  const line = String(result.stdout || '').trim().split('\n').filter(Boolean).pop()
+  const child = await run(runtime.pythonBin, ['-c', script], { capture: true, env: probeEnv() })
+  const line = String(child.stdout || '').trim().split('\n').filter(Boolean).pop()
   try {
     return JSON.parse(line)
   } catch {
-    return { cudaDevices: 0, inference: false, error: String(result.stderr || 'probe failed').trim() }
+    return { cudaDevices: 0, inference: false, error: String(child.stderr || 'probe failed').trim() }
   }
+}
+
+function probeEnv() {
+  return { ...process.env, [CUDA_LIBRARY_ROOT_ENV]: process.env[CUDA_LIBRARY_ROOT_ENV] || cudaLibraryRoot() }
 }
 
 async function setConfigDevice(device, computeType) {
@@ -177,10 +168,8 @@ async function clearStoredDevicePreference() {
 }
 
 async function main() {
-  const pythonBin = bundledPythonPath()
-  try {
-    await access(pythonBin)
-  } catch {
+  const runtime = resolveSttRuntime()
+  if (!runtime) {
     log('Bundled STT runtime is missing. Run `pnpm start` once to prepare it, then retry.')
     process.exitCode = 1
     return
@@ -190,10 +179,9 @@ async function main() {
 
   const gpu = await detectGpu()
   if (gpu.vendor !== 'nvidia') {
-    log('No NVIDIA GPU detected. GPU acceleration is only supported on NVIDIA hardware; staying on CPU.')
-    if (!checkOnly) {
-      await setConfigDevice('cpu', 'int8')
-    }
+    // "auto" already resolves to the CPU here; pinning it in the config would
+    // outlive a later GPU or driver install.
+    log('No NVIDIA GPU detected. GPU acceleration is only supported on NVIDIA hardware; "auto" stays on the CPU.')
     return
   }
   log(`GPU: ${gpu.name} (driver ${gpu.driver})`)
@@ -205,7 +193,7 @@ async function main() {
 
   // Check mode must not download a Whisper model just to answer a question, so it
   // reports on library availability instead of running a real inference.
-  let probe = await probeCuda(pythonBin, { runInference: !checkOnly })
+  let probe = await probeCuda(runtime, { runInference: !checkOnly })
   log(`CUDA devices visible to CTranslate2: ${probe.cudaDevices}`)
 
   if (checkOnly) {
@@ -226,25 +214,25 @@ async function main() {
     log('CUDA inference already works. No install needed.')
   } else {
 
-    const targets = await existingPythons()
+    const root = cudaLibraryRoot()
     log(`Installing CUDA runtime libraries: ${CUDA_PACKAGES.join(', ')}`)
-    log(`This downloads roughly 1.3 GB per runtime (${targets.length} target(s)) and may take a few minutes.`)
-    for (const target of targets) {
-      log(`  -> ${path.relative(rootDir, target)}`)
-      const install = await run(target, ['-m', 'pip', 'install', '--no-input', ...CUDA_PACKAGES])
-      if (!install.ok) {
-        log('Install failed. Staying on CPU.')
-        await setConfigDevice('cpu', 'int8')
-        process.exitCode = 1
-        return
-      }
+    log(`Into ${root}. This downloads roughly 1.3 GB and may take a few minutes.`)
+    const install = await installCudaLibraries({
+      pythonBin: runtime.pythonBin,
+      root,
+      onOutput: (text) => process.stdout.write(text)
+    })
+    if (!install.ok) {
+      log(`Install failed: ${install.error}`)
+      log('Nothing changed: "auto" keeps using the CPU until the libraries are installed.')
+      process.exitCode = 1
+      return
     }
 
-    probe = await probeCuda(pythonBin)
+    probe = await probeCuda(runtime)
     if (!probe.inference) {
       log(`CUDA still unavailable after install: ${probe.error || 'unknown error'}`)
-      log('Staying on CPU so dictation keeps working.')
-      await setConfigDevice('cpu', 'int8')
+      log('Nothing changed: "auto" keeps using the CPU, and DicTray shows why in its Speech to Text Device menu.')
       process.exitCode = 1
       return
     }
