@@ -155,3 +155,50 @@ test('an output with no adjustable volume is left alone and does not wedge the d
   await duck.release('local')
   assert.equal(bridge.state.level, 0.8)
 })
+
+test('a duck that lowers the volume but then fails is still restored', async () => {
+  const bridge = fakeBridge(0.8)
+  bridge.setState = async (next) => {
+    bridge.sets.push({ ...next })
+    bridge.state = { level: next.level, muted: bridge.state.muted }
+    if (bridge.sets.length === 1) {
+      throw new Error('set-mute failed')
+    }
+  }
+  const duck = new VolumeDuckCoordinator({ bridge })
+  await assert.rejects(duck.acquire('local', 0.3))
+  assert.equal(bridge.state.level, 0.3)
+  await duck.release('local')
+  assert.equal(bridge.state.level, 0.8)
+})
+
+test('a failed read during restore keeps the original level for the next try', async () => {
+  const bridge = fakeBridge(0.8)
+  const duck = new VolumeDuckCoordinator({ bridge })
+  await duck.acquire('local', 0.3)
+  const realGet = bridge.getState
+  bridge.getState = async () => {
+    throw new Error('helper failed')
+  }
+  await assert.rejects(duck.release('local'))
+  bridge.getState = realGet
+  // The next dictation must not take the ducked 30% as the user's level.
+  await duck.acquire('local', 0.3)
+  await duck.release('local')
+  assert.equal(bridge.state.level, 0.8)
+})
+
+test('crash recovery keeps its file when the volume cannot be read yet', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'dictray-duck-'))
+  const baselinePath = path.join(dir, 'volume-duck.json')
+  await writeFile(baselinePath, JSON.stringify({ level: 0.8, muted: false, appliedLevel: 0.3 }))
+  const bridge = fakeBridge(0.3)
+  const realGet = bridge.getState
+  bridge.getState = async () => {
+    throw new Error('no adjustable volume')
+  }
+  await assert.rejects(new VolumeDuckCoordinator({ bridge, baselinePath }).recoverAfterCrash())
+  bridge.getState = realGet
+  assert.equal(await new VolumeDuckCoordinator({ bridge, baselinePath }).recoverAfterCrash(), true)
+  assert.equal(bridge.state.level, 0.8)
+})

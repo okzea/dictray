@@ -93,15 +93,19 @@ export class VolumeDuckCoordinator {
       if (!saved) {
         return false
       }
-      await this.clearSavedBaseline()
       if (saved.appliedLevel === null || saved.appliedLevel === undefined) {
+        await this.clearSavedBaseline()
         return false
       }
+      // Keep the file until we know: a failed read here (helper error, an
+      // output without software volume) must not lose the repair for good.
       const current = await this.bridge.getState()
       if (!this.stillAtAppliedLevel(current, saved.appliedLevel)) {
+        await this.clearSavedBaseline()
         return false
       }
       await this.bridge.setState({ level: saved.level, muted: saved.muted })
+      await this.clearSavedBaseline()
       this.logger(`[dictray] Restored output volume to ${Math.round(saved.level * 100)}% after an unfinished duck.`)
       return true
     })
@@ -165,28 +169,33 @@ export class VolumeDuckCoordinator {
       }
     }
 
-    await this.bridge.setState({ level: target, muted: false })
+    // Record the duck before setting it: a bridge can lower the volume and
+    // still fail (Linux sets level and mute in two calls, osascript times
+    // out), and restore needs to know what we may have changed.
     baseline.appliedLevel = target
     await this.saveBaseline()
+    await this.bridge.setState({ level: target, muted: false })
   }
 
   async restore() {
     const baseline = this.baseline
-    this.baseline = null
     if (!baseline || baseline.appliedLevel === null) {
+      this.baseline = null
+      await this.clearSavedBaseline()
       return
     }
 
-    try {
-      const current = await this.bridge.getState()
-      if (!this.stillAtAppliedLevel(current, baseline.appliedLevel)) {
-        this.logger('[dictray] Output volume changed while ducked; leaving it where the user put it.')
-        return
-      }
+    // On failure the baseline stays (in memory and on disk): the next duck
+    // reuses it instead of mistaking the ducked level for the user's, and the
+    // next release or start tries the restore again.
+    const current = await this.bridge.getState()
+    if (!this.stillAtAppliedLevel(current, baseline.appliedLevel)) {
+      this.logger('[dictray] Output volume changed while ducked; leaving it where the user put it.')
+    } else {
       await this.bridge.setState({ level: baseline.level, muted: baseline.muted })
-    } finally {
-      await this.clearSavedBaseline()
     }
+    this.baseline = null
+    await this.clearSavedBaseline()
   }
 
   async saveBaseline() {

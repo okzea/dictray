@@ -376,6 +376,9 @@ let lastSttHealthLogSignature = ''
 let volumeDucking = null
 let volumeDuckSessionId = 0
 const nearbyRemoteRestoreTimers = new Map()
+// The dictation each peer is ducking for, so a stop for an earlier one that
+// arrives late (UDP reorders) does not release a newer one.
+const nearbyRemoteEventIds = new Map()
 let dailyCharacterStats = {
   days: {}
 }
@@ -5152,6 +5155,10 @@ async function duckSystemVolumeForNearbyPeer(event = {}) {
   }
 
   scheduleNearbyRemoteRestore(event)
+  const eventId = String(event?.eventId || '').trim()
+  if (eventId) {
+    nearbyRemoteEventIds.set(nearbyDuckHolder(event), eventId)
+  }
   try {
     await volumeDucking.acquire(nearbyDuckHolder(event), normalizeDuckingLevel(event?.level ?? duckingLevel))
   } catch (error) {
@@ -5172,10 +5179,17 @@ async function restoreSystemVolumeAfterNearbyDucking(event = null) {
   try {
     if (event) {
       const holder = nearbyDuckHolder(event)
+      const eventId = String(event?.eventId || '').trim()
+      const currentEventId = nearbyRemoteEventIds.get(holder)
+      if (eventId && currentEventId && eventId !== currentEventId) {
+        return
+      }
+      nearbyRemoteEventIds.delete(holder)
       clearNearbyRemoteRestoreTimer(holder)
       await volumeDucking.release(holder)
       return
     }
+    nearbyRemoteEventIds.clear()
     clearNearbyRemoteRestoreTimer()
     await volumeDucking.releaseMatching((holder) => holder.startsWith(REMOTE_DUCK_HOLDER_PREFIX))
   } catch (error) {
@@ -7843,6 +7857,8 @@ async function performQuitCleanup() {
     })
     nearbyDucking = null
 
+    // Makes a still-pending delayed duck (Windows, 260 ms) a no-op.
+    volumeDuckSessionId += 1
     clearNearbyRemoteRestoreTimer()
     await volumeDucking?.releaseAll().catch(() => null)
   })().finally(() => {
