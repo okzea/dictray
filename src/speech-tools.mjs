@@ -6,7 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import readline from 'node:readline'
 import { promisify } from 'node:util'
-import { CUDA_LIBRARY_ROOT_ENV, cudaLibraryRoot } from './gpu-acceleration.mjs'
+import { CUDA_LIBRARY_ROOT_ENV, cudaLibraryDirs, cudaLibraryRoot } from './gpu-acceleration.mjs'
 
 const execFileAsync = promisify(execFile)
 
@@ -140,7 +140,12 @@ async function buildSpeechChildEnv(baseEnv = process.env) {
   if (cudaRoot && !String(env[CUDA_LIBRARY_ROOT_ENV] || '').trim()) {
     env[CUDA_LIBRARY_ROOT_ENV] = cudaRoot
   }
-  const extraLibDirs = await resolveCudaLibraryDirs(env)
+  // Linux reads LD_LIBRARY_PATH only at process start, so the libraries
+  // "Enable GPU Acceleration" installed must be in the daemon's environment.
+  const extraLibDirs = [
+    ...(process.platform === 'linux' ? cudaLibraryDirs(cudaRoot, 'linux') : []),
+    ...await resolveCudaLibraryDirs(env)
+  ]
   if (!extraLibDirs.length) {
     return env
   }
@@ -959,6 +964,7 @@ export class SpeechTools {
             device: String(payload.device || stt.device || '').trim(),
             computeType: String(payload.computeType || stt.computeType || '').trim(),
             gpuUnavailableReason: String(payload.gpuUnavailableReason || '').trim(),
+            gpuUnavailableKind: String(payload.gpuUnavailableKind || '').trim(),
             error: ''
           }
           this._healthCacheAt = Date.now()
@@ -1188,7 +1194,8 @@ export class SpeechTools {
         computeType: String(result.payload?.computeType || '').trim(),
         model: String(result.payload?.model || '').trim(),
         cudaDeviceCount: Number(result.payload?.cudaDeviceCount) || 0,
-        gpuUnavailableReason: String(result.payload?.gpuUnavailableReason || '').trim()
+        gpuUnavailableReason: String(result.payload?.gpuUnavailableReason || '').trim(),
+        gpuUnavailableKind: String(result.payload?.gpuUnavailableKind || '').trim()
       }
     } catch (error) {
       return {
@@ -1273,7 +1280,8 @@ export class SpeechTools {
         computeType: String(result.payload?.computeType || '').trim(),
         model: String(result.payload?.model || '').trim(),
         cudaDeviceCount: Number(result.payload?.cudaDeviceCount) || 0,
-        gpuUnavailableReason: String(result.payload?.gpuUnavailableReason || '').trim()
+        gpuUnavailableReason: String(result.payload?.gpuUnavailableReason || '').trim(),
+        gpuUnavailableKind: String(result.payload?.gpuUnavailableKind || '').trim()
       }
     } catch (error) {
       return {
@@ -1314,6 +1322,7 @@ export class SpeechTools {
         device: String(payload.device || stt.local.device || '').trim(),
         computeType: String(payload.computeType || stt.local.computeType || '').trim(),
         gpuUnavailableReason: String(payload.gpuUnavailableReason || '').trim(),
+        gpuUnavailableKind: String(payload.gpuUnavailableKind || '').trim(),
         error: String(payload.error || '').trim()
       }
     } catch (error) {

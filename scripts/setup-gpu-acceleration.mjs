@@ -179,10 +179,9 @@ async function main() {
 
   const gpu = await detectGpu()
   if (gpu.vendor !== 'nvidia') {
-    log('No NVIDIA GPU detected. GPU acceleration is only supported on NVIDIA hardware; staying on CPU.')
-    if (!checkOnly) {
-      await setConfigDevice('cpu', 'int8')
-    }
+    // "auto" already resolves to the CPU here; pinning it in the config would
+    // outlive a later GPU or driver install.
+    log('No NVIDIA GPU detected. GPU acceleration is only supported on NVIDIA hardware; "auto" stays on the CPU.')
     return
   }
   log(`GPU: ${gpu.name} (driver ${gpu.driver})`)
@@ -225,8 +224,7 @@ async function main() {
     })
     if (!install.ok) {
       log(`Install failed: ${install.error}`)
-      log('Staying on CPU.')
-      await setConfigDevice('cpu', 'int8')
+      log('Nothing changed: "auto" keeps using the CPU until the libraries are installed.')
       process.exitCode = 1
       return
     }
@@ -234,8 +232,7 @@ async function main() {
     probe = await probeCuda(runtime)
     if (!probe.inference) {
       log(`CUDA still unavailable after install: ${probe.error || 'unknown error'}`)
-      log('Staying on CPU so dictation keeps working.')
-      await setConfigDevice('cpu', 'int8')
+      log('Nothing changed: "auto" keeps using the CPU, and DicTray shows why in its Speech to Text Device menu.')
       process.exitCode = 1
       return
     }

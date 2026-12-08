@@ -45,8 +45,8 @@ else:
 
 MODEL_CACHE = {}
 ACTIVE_RUNTIME = None
-# Set once CUDA cannot be used in this process: libraries missing at startup,
-# or a runtime-library error during load or inference. Reported to the tray.
+# Set once CUDA libraries cannot be loaded in this process, by the startup probe
+# or a load failure during model load or inference. Reported to the tray.
 CUDA_UNAVAILABLE_REASON = ""
 STATE_LOCK = threading.Lock()
 TRANSCRIBE_LOCK = threading.Lock()
@@ -108,7 +108,9 @@ def gpu_unavailable_reason() -> str:
 
 
 def available_devices() -> list[str]:
-    return ["cpu", "cuda"] if cuda_device_count() > 0 and not CUDA_UNAVAILABLE_REASON else ["cpu"]
+    # cuda stays listed while unavailable so a user who chose it still sees it
+    # selected; gpuUnavailableReason says why it does not run.
+    return ["cpu", "cuda"] if cuda_device_count() > 0 else ["cpu"]
 
 
 def normalize_device(value: str) -> str:
@@ -138,7 +140,10 @@ def allow_cpu_fallback(requested_device: str) -> bool:
 
 
 def cuda_runtime_unavailable(message: str) -> bool:
-    return dictray_cuda.is_runtime_library_error(message)
+    # Only a library that failed to load. A runtime fault from a loaded library
+    # (CUBLAS_STATUS_ALLOC_FAILED while a game holds the VRAM) propagates: the
+    # tray restarts the daemon and retries, and the GPU stays in use afterwards.
+    return dictray_cuda.is_library_load_failure(message)
 
 
 def ensure_whisper_imported() -> None:
@@ -386,7 +391,7 @@ def load_model(model_name: str, model_dir: str, requested_device: str, requested
         except Exception as error:  # pragma: no cover - native runtime surface
             last_error = error
             if fallback_allowed and attempt_device != "cpu" and cuda_runtime_unavailable(error_text(error)):
-                mark_cuda_runtime_unavailable(dictray_cuda.describe_runtime_error(error_text(error)))
+                mark_cuda_runtime_unavailable(dictray_cuda.describe_load_failure(error_text(error)))
                 continue
             raise
 
@@ -498,7 +503,7 @@ def transcribe_with_runtime(model_name: str, model_dir: str, requested_device: s
         return runtime, transcript, detected_language
     except Exception as error:
         if fallback_allowed and runtime.get("device") != "cpu" and cuda_runtime_unavailable(error_text(error)):
-            mark_cuda_runtime_unavailable(dictray_cuda.describe_runtime_error(error_text(error)))
+            mark_cuda_runtime_unavailable(dictray_cuda.describe_load_failure(error_text(error)))
             discard_runtime(runtime)
             fallback_model, fallback_runtime = load_model(model_name, model_dir, "cpu", "int8")
             transcript, detected_language = perform_transcribe(fallback_model, input_path, initial_prompt, language)
@@ -530,6 +535,8 @@ def runtime_payload(*, ok: bool = True, error: str = "") -> dict[str, object]:
         # Still ok: dictation works on the CPU. The tray shows the reason and
         # offers to install the CUDA libraries.
         payload["gpuUnavailableReason"] = reason
+        # Only missing libraries are set here; the tray offers the install for this kind.
+        payload["gpuUnavailableKind"] = dictray_cuda.MISSING_LIBRARIES
     if snapshot:
         payload.update(snapshot)
     if error:

@@ -44,7 +44,7 @@ import {
   sttPromptTextForPreferences
 } from '../src/stt-prompt-templates.mjs'
 import { createSttProvider } from '../src/stt-provider.mjs'
-import { CUDA_DOWNLOAD_SIZE_LABEL, gpuReasonIsMissingLibraries, installCudaLibraries } from '../src/gpu-acceleration.mjs'
+import { CUDA_DOWNLOAD_SIZE_LABEL, gpuInstallCanHelp, installCudaLibraries } from '../src/gpu-acceleration.mjs'
 import {
   SPEECH_EFFORT_HIGH,
   SPEECH_EFFORT_LOW,
@@ -336,10 +336,12 @@ let sttPreferences = {
   currentDevice: '',
   currentModel: '',
   gpuUnavailableReason: '',
+  gpuUnavailableKind: '',
   provider: '',
   error: ''
 }
 let gpuAccelerationInstall = null
+let speechEngineSwapInProgress = false
 let preferredInputDeviceId = ''
 let inputDeviceState = {
   available: [],
@@ -4484,7 +4486,7 @@ function gpuStatusMenuItems(actionItem) {
   const items = [{ label: `GPU unavailable: ${compactText(reason, 90)}`, enabled: false }]
   if (gpuAccelerationInstall) {
     items.push({ label: 'Installing GPU libraries…', enabled: false })
-  } else if (gpuReasonIsMissingLibraries(reason)) {
+  } else if (gpuInstallCanHelp(sttPreferences.gpuUnavailableKind)) {
     items.push({
       label: `Enable GPU Acceleration (downloads ${CUDA_DOWNLOAD_SIZE_LABEL})`,
       ...actionItem('enable_gpu_acceleration')
@@ -4494,17 +4496,37 @@ function gpuStatusMenuItems(actionItem) {
   return items
 }
 
-async function waitForSpeechIdle(timeoutMs = 120000) {
-  const startedAt = Date.now()
-  while ((activeSubmission || voiceState.phase !== 'idle') && Date.now() - startedAt < timeoutMs) {
-    await new Promise((resolve) => setTimeout(resolve, 1000))
+function speechEngineBusy() {
+  return Boolean(
+    activeSubmission
+    || controlCapture
+    || voiceState.phase !== 'idle'
+    || sttWarmupInFlight
+    || sttKeepWarmInFlight
+  )
+}
+
+/**
+ * Waits, without a deadline, until no dictation or warmup uses the speech
+ * engine, then claims it: beginCaptureTurn refuses new dictations until
+ * releaseSpeechEngine(). The check and the claim run in the same tick, so a
+ * dictation cannot slip in between.
+ */
+async function claimIdleSpeechEngine() {
+  while (speechEngineBusy()) {
+    await new Promise((resolve) => setTimeout(resolve, 500))
   }
+  speechEngineSwapInProgress = true
+}
+
+function releaseSpeechEngine() {
+  speechEngineSwapInProgress = false
 }
 
 /**
  * Downloads cuBLAS/cuDNN with the bundled Python's pip, then restarts the
  * speech engine so "auto" picks the GPU. Dictation keeps running on the CPU
- * during the download.
+ * during the download; the restart waits for the current one to finish.
  */
 function enableGpuAcceleration() {
   if (gpuAccelerationInstall) {
@@ -4516,16 +4538,28 @@ function enableGpuAcceleration() {
     void appendDiagnosticsLog('gpu-acceleration-install', { pythonBin })
     rebuildMenu()
 
-    const result = await installCudaLibraries({ pythonBin })
-    void appendDiagnosticsLog('gpu-acceleration-install-result', result)
+    let result
+    try {
+      // The daemon holds the DLLs open, so it stops before the folders swap.
+      result = await installCudaLibraries({
+        pythonBin,
+        beforeSwap: async () => {
+          await claimIdleSpeechEngine()
+          await speech.dispose()
+        }
+      })
+      void appendDiagnosticsLog('gpu-acceleration-install-result', result)
+      if (result.ok) {
+        await speech.warmStt().catch(() => null)
+      }
+    } finally {
+      releaseSpeechEngine()
+    }
     if (!result.ok) {
       showNotification(APP_NAME, `GPU libraries could not be installed: ${compactText(result.error, 120)}`)
       return result
     }
 
-    await waitForSpeechIdle()
-    await speech.dispose().catch(() => null)
-    await speech.warmStt().catch(() => null)
     await refreshRuntimeState(false)
     if (sttPreferences.gpuUnavailableReason) {
       showNotification(APP_NAME, `GPU libraries installed, but the GPU is still unavailable: ${compactText(sttPreferences.gpuUnavailableReason, 100)}`)
@@ -4545,7 +4579,9 @@ function enableGpuAcceleration() {
 function sttDeviceMenuLabel(value) {
   const normalized = String(value || '').trim().toLowerCase()
   if (normalized === STT_DEVICE_GPU) {
-    return 'GPU (CUDA): faster, needs compatible GPU/driver'
+    return sttPreferences.gpuUnavailableReason
+      ? 'GPU (CUDA): unavailable, see above'
+      : 'GPU (CUDA): faster, needs compatible GPU/driver'
   }
   if (normalized === STT_DEVICE_CPU) {
     return 'CPU: works everywhere, slower on bigger models'
@@ -5386,7 +5422,7 @@ async function runSttKeepWarmTick() {
   if (sttKeepWarmInFlight || !speech?.config?.enabled) {
     return
   }
-  if (voiceState.phase !== 'idle' || activeSubmission || sttWarmupInFlight) {
+  if (voiceState.phase !== 'idle' || activeSubmission || sttWarmupInFlight || speechEngineSwapInProgress) {
     return
   }
 
@@ -5420,7 +5456,8 @@ function shouldSkipBackgroundRuntimeRefresh() {
     return false
   }
   return Boolean(
-    activeSubmission
+    speechEngineSwapInProgress
+    || activeSubmission
     || sttWarmupInFlight
     || sttKeepWarmInFlight
     || voiceState.phase !== 'idle'
@@ -5501,6 +5538,7 @@ async function refreshRuntimeState(notify = false) {
     currentDevice,
     currentModel,
     gpuUnavailableReason: String(runtime.gpuUnavailableReason || sttHealth?.gpuUnavailableReason || '').trim(),
+    gpuUnavailableKind: String(runtime.gpuUnavailableKind || sttHealth?.gpuUnavailableKind || '').trim(),
     error: String(runtime.error || sttHealth?.error || '').trim()
   }
 
@@ -7059,6 +7097,9 @@ async function startDictationCapture({
 // the control pipe. Throws if recording could not start, after resetting the
 // voice state and the ducked volume.
 async function beginCaptureTurn() {
+  if (speechEngineSwapInProgress) {
+    throw new Error('Switching Speech to Text to the GPU. Try again in a few seconds.')
+  }
   cancelActiveSubmission()
   voiceOverlayFocusedBounds = null
   beginTurnContextCapture({ defer: process.platform === 'darwin' })
