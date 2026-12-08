@@ -44,6 +44,7 @@ import {
   sttPromptTextForPreferences
 } from '../src/stt-prompt-templates.mjs'
 import { createSttProvider } from '../src/stt-provider.mjs'
+import { CUDA_DOWNLOAD_SIZE_LABEL, gpuReasonIsMissingLibraries, installCudaLibraries } from '../src/gpu-acceleration.mjs'
 import {
   SPEECH_EFFORT_HIGH,
   SPEECH_EFFORT_LOW,
@@ -334,9 +335,11 @@ let sttPreferences = {
   selectedPromptContext: '',
   currentDevice: '',
   currentModel: '',
+  gpuUnavailableReason: '',
   provider: '',
   error: ''
 }
+let gpuAccelerationInstall = null
 let preferredInputDeviceId = ''
 let inputDeviceState = {
   available: [],
@@ -857,7 +860,7 @@ function buildDetailedControlMenu(options = {}) {
   ]
 
   const sttDeviceMenu = sttPreferences.supported
-    ? sttPreferences.options.map((value) => ({
+    ? [...gpuStatusMenuItems((action) => ({ command: { action } })), ...sttPreferences.options.map((value) => ({
         label: sttDeviceMenuLabel(value),
         type: 'radio',
         checked: sttPreferences.selectedDevice === value,
@@ -865,7 +868,7 @@ function buildDetailedControlMenu(options = {}) {
           action: 'set_stt_device',
           value
         }
-      }))
+      }))]
     : [{
         label: 'Not available for this STT provider',
         enabled: false
@@ -1027,7 +1030,7 @@ function buildDetailedControlMenu(options = {}) {
       submenu: inputSourceMenu
     },
     {
-      label: 'Speech to Text Device',
+      label: sttDeviceMenuTitle(),
       submenu: sttDeviceMenu
     },
     {
@@ -1513,6 +1516,9 @@ async function handleExternalMenuCommand(command = {}) {
       break
     case 'set_stt_device':
       void updateSttPreferences({ sttDevice: command?.value })
+      break
+    case 'enable_gpu_acceleration':
+      void enableGpuAcceleration()
       break
     case 'set_stt_model':
       void updateSttPreferences({ sttModel: command?.value })
@@ -4461,6 +4467,81 @@ function sttDeviceLabel(value) {
   return value === STT_DEVICE_GPU ? 'GPU (CUDA)' : 'CPU'
 }
 
+// "auto" falls back to the CPU when the GPU cannot be used; say so where the
+// device is chosen rather than letting a 50 s CPU transcription pass as normal.
+function sttDeviceMenuTitle() {
+  if (!sttPreferences.gpuUnavailableReason) {
+    return 'Speech to Text Device'
+  }
+  return `Speech to Text Device: ${sttDeviceLabel(sttPreferences.currentDevice || STT_DEVICE_CPU)} (GPU unavailable)`
+}
+
+function gpuStatusMenuItems(actionItem) {
+  const reason = sttPreferences.gpuUnavailableReason
+  if (!reason) {
+    return []
+  }
+  const items = [{ label: `GPU unavailable: ${compactText(reason, 90)}`, enabled: false }]
+  if (gpuAccelerationInstall) {
+    items.push({ label: 'Installing GPU libraries…', enabled: false })
+  } else if (gpuReasonIsMissingLibraries(reason)) {
+    items.push({
+      label: `Enable GPU Acceleration (downloads ${CUDA_DOWNLOAD_SIZE_LABEL})`,
+      ...actionItem('enable_gpu_acceleration')
+    })
+  }
+  items.push({ type: 'separator' })
+  return items
+}
+
+async function waitForSpeechIdle(timeoutMs = 120000) {
+  const startedAt = Date.now()
+  while ((activeSubmission || voiceState.phase !== 'idle') && Date.now() - startedAt < timeoutMs) {
+    await new Promise((resolve) => setTimeout(resolve, 1000))
+  }
+}
+
+/**
+ * Downloads cuBLAS/cuDNN with the bundled Python's pip, then restarts the
+ * speech engine so "auto" picks the GPU. Dictation keeps running on the CPU
+ * during the download.
+ */
+function enableGpuAcceleration() {
+  if (gpuAccelerationInstall) {
+    return gpuAccelerationInstall
+  }
+  gpuAccelerationInstall = (async () => {
+    const pythonBin = String(runtimeConfig?.stt?.local?.pythonBin || '').trim()
+    showNotification(APP_NAME, `Downloading GPU libraries (${CUDA_DOWNLOAD_SIZE_LABEL}). Dictation keeps working on the CPU meanwhile.`)
+    void appendDiagnosticsLog('gpu-acceleration-install', { pythonBin })
+    rebuildMenu()
+
+    const result = await installCudaLibraries({ pythonBin })
+    void appendDiagnosticsLog('gpu-acceleration-install-result', result)
+    if (!result.ok) {
+      showNotification(APP_NAME, `GPU libraries could not be installed: ${compactText(result.error, 120)}`)
+      return result
+    }
+
+    await waitForSpeechIdle()
+    await speech.dispose().catch(() => null)
+    await speech.warmStt().catch(() => null)
+    await refreshRuntimeState(false)
+    if (sttPreferences.gpuUnavailableReason) {
+      showNotification(APP_NAME, `GPU libraries installed, but the GPU is still unavailable: ${compactText(sttPreferences.gpuUnavailableReason, 100)}`)
+    } else if (sttPreferences.currentDevice === STT_DEVICE_GPU) {
+      showNotification(APP_NAME, `GPU acceleration is on: ${SPEECH_TO_TEXT_LABEL} now runs on the GPU (CUDA).`)
+    } else {
+      showNotification(APP_NAME, 'GPU libraries installed. Choose GPU (CUDA) under Speech to Text Device to use it.')
+    }
+    return result
+  })().finally(() => {
+    gpuAccelerationInstall = null
+    rebuildMenu()
+  })
+  return gpuAccelerationInstall
+}
+
 function sttDeviceMenuLabel(value) {
   const normalized = String(value || '').trim().toLowerCase()
   if (normalized === STT_DEVICE_GPU) {
@@ -4747,14 +4828,14 @@ function rebuildMenu() {
   ]
 
   const sttDeviceMenu = sttPreferences.supported
-    ? sttPreferences.options.map((value) => ({
+    ? [...gpuStatusMenuItems((action) => ({ click: () => void handleExternalMenuCommand({ action }) })), ...sttPreferences.options.map((value) => ({
         label: sttDeviceMenuLabel(value),
         type: 'radio',
         checked: sttPreferences.selectedDevice === value,
         click: () => {
           void updateSttPreferences({ sttDevice: value })
         }
-      }))
+      }))]
     : [{
         label: 'Not available for this STT provider',
         enabled: false
@@ -4852,7 +4933,7 @@ function rebuildMenu() {
       submenu: inputSourceMenu
     },
     {
-      label: 'Speech to Text Device',
+      label: sttDeviceMenuTitle(),
       submenu: sttDeviceMenu
     },
     {
@@ -5419,6 +5500,7 @@ async function refreshRuntimeState(notify = false) {
     provider: String(sttHealth?.providerLabel || speech?.label || runtimeConfig?.stt?.provider || '').trim(),
     currentDevice,
     currentModel,
+    gpuUnavailableReason: String(runtime.gpuUnavailableReason || sttHealth?.gpuUnavailableReason || '').trim(),
     error: String(runtime.error || sttHealth?.error || '').trim()
   }
 
@@ -5431,7 +5513,8 @@ async function refreshRuntimeState(notify = false) {
     model: String(sttHealth?.model || runtimeConfig?.stt?.local?.model || '').trim(),
     modelDir: String(sttHealth?.modelDir || runtimeConfig?.stt?.local?.modelDir || '').trim(),
     device: String(sttHealth?.device || runtimeConfig?.stt?.local?.device || '').trim(),
-    computeType: String(sttHealth?.computeType || runtimeConfig?.stt?.local?.computeType || '').trim()
+    computeType: String(sttHealth?.computeType || runtimeConfig?.stt?.local?.computeType || '').trim(),
+    gpuUnavailableReason: String(sttHealth?.gpuUnavailableReason || '').trim()
   }
   const sttHealthSignature = JSON.stringify(sttHealthSnapshot)
   if (sttHealthSignature !== lastSttHealthLogSignature) {

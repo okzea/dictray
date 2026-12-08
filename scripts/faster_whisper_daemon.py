@@ -19,51 +19,9 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 
-def _register_bundled_cuda_libraries() -> None:
-    """Make pip-installed NVIDIA runtime libraries loadable.
+import dictray_cuda
 
-    CTranslate2 resolves cuBLAS/cuDNN through its own loader call, which honours
-    PATH (Windows) or LD_LIBRARY_PATH (Linux) but not os.add_dll_directory, so
-    the wheel library directories have to be registered before ctranslate2 is
-    imported. The wheels ship them under nvidia/*/bin on Windows and
-    nvidia/*/lib elsewhere.
-    """
-    try:
-        import sysconfig
-
-        site_dir = sysconfig.get_paths().get("purelib") or ""
-    except Exception:
-        return
-    if not site_dir:
-        return
-
-    nvidia_root = os.path.join(site_dir, "nvidia")
-    if not os.path.isdir(nvidia_root):
-        return
-
-    is_windows = os.name == "nt"
-    lib_subdir = "bin" if is_windows else "lib"
-    path_var = "PATH" if is_windows else "LD_LIBRARY_PATH"
-
-    discovered = []
-    try:
-        for entry in sorted(os.listdir(nvidia_root)):
-            lib_dir = os.path.join(nvidia_root, entry, lib_subdir)
-            if os.path.isdir(lib_dir):
-                discovered.append(lib_dir)
-                if is_windows:
-                    try:
-                        os.add_dll_directory(lib_dir)
-                    except Exception:
-                        pass
-    except Exception:
-        return
-
-    if discovered:
-        os.environ[path_var] = os.pathsep.join(discovered + [os.environ.get(path_var, "")])
-
-
-_register_bundled_cuda_libraries()
+CUDA_LIBRARY_DIRS = dictray_cuda.register_library_dirs()
 
 try:
     import ctranslate2
@@ -87,7 +45,9 @@ else:
 
 MODEL_CACHE = {}
 ACTIVE_RUNTIME = None
-CUDA_RUNTIME_UNAVAILABLE = False
+# Set once CUDA cannot be used in this process: libraries missing at startup,
+# or a runtime-library error during load or inference. Reported to the tray.
+CUDA_UNAVAILABLE_REASON = ""
 STATE_LOCK = threading.Lock()
 TRANSCRIBE_LOCK = threading.Lock()
 FFMPEG_BIN = os.getenv("STT_FFMPEG_BIN", "ffmpeg")
@@ -132,13 +92,23 @@ def cuda_device_count() -> int:
         return 0
 
 
-def mark_cuda_runtime_unavailable() -> None:
+def mark_cuda_runtime_unavailable(reason: str) -> None:
     # A CUDA device can be present while its runtime libraries (cuBLAS, cuDNN)
     # are not. Once that has failed, "auto" must stay on the CPU: retrying CUDA
     # in the same process hangs inside model.transcribe() instead of raising,
     # which wedges TRANSCRIBE_LOCK and every request after it.
-    global CUDA_RUNTIME_UNAVAILABLE
-    CUDA_RUNTIME_UNAVAILABLE = True
+    global CUDA_UNAVAILABLE_REASON
+    if not CUDA_UNAVAILABLE_REASON:
+        CUDA_UNAVAILABLE_REASON = reason or "CUDA runtime failed"
+
+
+def gpu_unavailable_reason() -> str:
+    """Why a visible CUDA device cannot be used, or "" when it can (or there is none)."""
+    return CUDA_UNAVAILABLE_REASON if cuda_device_count() > 0 else ""
+
+
+def available_devices() -> list[str]:
+    return ["cpu", "cuda"] if cuda_device_count() > 0 and not CUDA_UNAVAILABLE_REASON else ["cpu"]
 
 
 def normalize_device(value: str) -> str:
@@ -146,11 +116,13 @@ def normalize_device(value: str) -> str:
     if requested == "gpu":
         requested = "cuda"
     if requested == "auto":
-        return "cuda" if cuda_device_count() > 0 and not CUDA_RUNTIME_UNAVAILABLE else "cpu"
+        return "cuda" if cuda_device_count() > 0 and not CUDA_UNAVAILABLE_REASON else "cpu"
     if requested not in {"cpu", "cuda"}:
         raise ValueError("device must be one of: auto, cpu, cuda")
     if requested == "cuda" and cuda_device_count() <= 0:
         raise ValueError("cuda was requested but no CUDA-capable device is available")
+    if requested == "cuda" and CUDA_UNAVAILABLE_REASON:
+        raise ValueError(f"cuda was requested but the GPU is unavailable: {CUDA_UNAVAILABLE_REASON}")
     return requested
 
 
@@ -166,11 +138,7 @@ def allow_cpu_fallback(requested_device: str) -> bool:
 
 
 def cuda_runtime_unavailable(message: str) -> bool:
-    return bool(message) and (
-        "cublas" in message.lower()
-        or "cudnn" in message.lower()
-        or ("cuda" in message.lower() and ("not found" in message.lower() or "cannot be loaded" in message.lower() or "load failed" in message.lower()))
-    )
+    return dictray_cuda.is_runtime_library_error(message)
 
 
 def ensure_whisper_imported() -> None:
@@ -418,7 +386,7 @@ def load_model(model_name: str, model_dir: str, requested_device: str, requested
         except Exception as error:  # pragma: no cover - native runtime surface
             last_error = error
             if fallback_allowed and attempt_device != "cpu" and cuda_runtime_unavailable(error_text(error)):
-                mark_cuda_runtime_unavailable()
+                mark_cuda_runtime_unavailable(dictray_cuda.describe_runtime_error(error_text(error)))
                 continue
             raise
 
@@ -530,7 +498,7 @@ def transcribe_with_runtime(model_name: str, model_dir: str, requested_device: s
         return runtime, transcript, detected_language
     except Exception as error:
         if fallback_allowed and runtime.get("device") != "cpu" and cuda_runtime_unavailable(error_text(error)):
-            mark_cuda_runtime_unavailable()
+            mark_cuda_runtime_unavailable(dictray_cuda.describe_runtime_error(error_text(error)))
             discard_runtime(runtime)
             fallback_model, fallback_runtime = load_model(model_name, model_dir, "cpu", "int8")
             transcript, detected_language = perform_transcribe(fallback_model, input_path, initial_prompt, language)
@@ -548,14 +516,20 @@ def write_silent_wav(file_path: str, duration_ms: int = 120) -> None:
         handle.writeframes(b"\x00\x00" * sample_count)
 
 
-def runtime_payload(*, ok: bool = True, error: str = "") -> dict[str, str | bool]:
+def runtime_payload(*, ok: bool = True, error: str = "") -> dict[str, object]:
     snapshot = runtime_snapshot()
-    payload: dict[str, str | bool] = {
+    payload: dict[str, object] = {
         "ok": ok,
         "ready": bool(snapshot),
         "busy": TRANSCRIBE_LOCK.locked(),
         "cudaDeviceCount": cuda_device_count(),
+        "cudaLibraryDirs": len(CUDA_LIBRARY_DIRS),
     }
+    reason = gpu_unavailable_reason()
+    if reason:
+        # Still ok: dictation works on the CPU. The tray shows the reason and
+        # offers to install the CUDA libraries.
+        payload["gpuUnavailableReason"] = reason
     if snapshot:
         payload.update(snapshot)
     if error:
@@ -665,7 +639,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(503, runtime_payload(ok=False, error=IMPORT_ERROR))
                 return
             payload = runtime_payload()
-            payload["availableDevices"] = ["cpu", "cuda"] if cuda_device_count() > 0 else ["cpu"]
+            payload["availableDevices"] = available_devices()
             self.send_json(200, payload)
             return
         self.send_json(404, {"ok": False, "error": "Not found"})
@@ -735,7 +709,7 @@ class Handler(BaseHTTPRequestHandler):
                         set_active_runtime(None)
                 # Apply the requested runtime settings by warming with the new config
                 payload = warm_runtime(command)
-                payload["availableDevices"] = ["cpu", "cuda"] if cuda_device_count() > 0 else ["cpu"]
+                payload["availableDevices"] = available_devices()
                 self.send_json(200, payload)
                 return
 
@@ -744,7 +718,16 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(503, runtime_payload(ok=False, error=error_text(error) or "Unknown daemon error"))
 
 
+def probe_cuda_at_startup() -> None:
+    if cuda_device_count() <= 0:
+        return
+    reason = dictray_cuda.probe_runtime_libraries()
+    if reason:
+        mark_cuda_runtime_unavailable(reason)
+
+
 def main() -> int:
+    probe_cuda_at_startup()
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", default="4591")
