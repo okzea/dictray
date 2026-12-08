@@ -29,6 +29,7 @@ import {
 import { buildLinuxLauncherManifest, ensureLinuxProductSetup } from '../src/linux-product-integration.mjs'
 import { launchLinuxNativeUi } from '../src/linux-native-ui.mjs'
 import { NearbyDuckingService } from '../src/nearby-ducking.mjs'
+import { SHARED_INFERENCE_DEFAULT_PORT, SharedInferenceClient, SharedInferenceServer } from '../src/shared-inference.mjs'
 import { isWindowsAutostartEnabled, setWindowsAutostart } from '../src/windows-autostart.mjs'
 import { checkForUpdate, releasesPageUrl } from '../src/update-check.mjs'
 import { createRewriteProvider } from '../src/rewrite-provider.mjs'
@@ -308,6 +309,11 @@ let duckingEnabled = true
 let duckingLevel = 0.3
 let nearbyDuckingEnabled = false
 let nearbyDuckingSharedSecret = ''
+let sharedInferenceHostEnabled = false
+let sharedInferenceClientEnabled = false
+let sharedInferenceServer = null
+let sharedInferenceClient = null
+let sharedInferencePresenceTimer = null
 let pressEnterAfterInsert = false
 let activePressEnterAfterInsert = false
 let shortcutMode = SHORTCUT_MODE_TOGGLE
@@ -998,6 +1004,25 @@ function buildDetailedControlMenu(options = {}) {
         },
         { type: 'separator' },
         {
+          label: SHARE_SPEECH_MODEL_LABEL,
+          type: 'checkbox',
+          checked: sharedInferenceHostEnabled,
+          command: {
+            action: 'set_shared_inference_host',
+            value: !sharedInferenceHostEnabled
+          }
+        },
+        {
+          label: useSharedSpeechModelLabel(),
+          type: 'checkbox',
+          checked: sharedInferenceClientEnabled,
+          command: {
+            action: 'set_shared_inference_client',
+            value: !sharedInferenceClientEnabled
+          }
+        },
+        { type: 'separator' },
+        {
           label: 'Show Pairing Code',
           command: {
             action: 'start_nearby_pairing'
@@ -1490,6 +1515,12 @@ async function handleExternalMenuCommand(command = {}) {
       break
     case 'forget_nearby_pairing':
       void forgetNearbyDuckingPairing()
+      break
+    case 'set_shared_inference_host':
+      void updateSharedInferenceHost(Boolean(command?.value))
+      break
+    case 'set_shared_inference_client':
+      void updateSharedInferenceClient(Boolean(command?.value))
       break
     case 'switch_rewrite_model':
       if (String(command?.value || '').trim()) {
@@ -4015,6 +4046,8 @@ async function loadTraySettings() {
   if (parsed?.nearbyDuckingSharedSecret !== undefined) {
     nearbyDuckingSharedSecret = String(parsed?.nearbyDuckingSharedSecret || '').trim()
   }
+  sharedInferenceHostEnabled = parsed?.sharedInferenceHost === true
+  sharedInferenceClientEnabled = parsed?.sharedInferenceClient === true
   if (parsed?.pressEnterAfterInsert !== undefined) {
     pressEnterAfterInsert = Boolean(parsed?.pressEnterAfterInsert)
   }
@@ -4036,6 +4069,8 @@ async function saveTraySettings() {
     duckingLevel,
     nearbyDuckingEnabled,
     nearbyDuckingSharedSecret: nearbyDuckingSharedSecret || undefined,
+    sharedInferenceHost: sharedInferenceHostEnabled || undefined,
+    sharedInferenceClient: sharedInferenceClientEnabled || undefined,
     pressEnterAfterInsert,
     shortcutMode,
     promptHotkey: promptTrayHotkey,
@@ -4566,6 +4601,23 @@ function buildNearbyDuckingMenuTemplate() {
       checked: nearbyDuckingEnabled,
       click: (item) => {
         void updateNearbyDuckingEnabled(Boolean(item.checked))
+      }
+    },
+    { type: 'separator' },
+    {
+      label: SHARE_SPEECH_MODEL_LABEL,
+      type: 'checkbox',
+      checked: sharedInferenceHostEnabled,
+      click: (item) => {
+        void updateSharedInferenceHost(Boolean(item.checked))
+      }
+    },
+    {
+      label: useSharedSpeechModelLabel(),
+      type: 'checkbox',
+      checked: sharedInferenceClientEnabled,
+      click: (item) => {
+        void updateSharedInferenceClient(Boolean(item.checked))
       }
     },
     { type: 'separator' },
@@ -6652,7 +6704,7 @@ async function processAudioSubmission(payload = {}, { control = null } = {}) {
     throwIfSubmissionCancelled(submission)
     let transcribePayload
     try {
-      transcribePayload = await speech.transcribeAudioBuffer(
+      transcribePayload = await transcribeDictationAudio(
         Buffer.from(audioBytes),
         payload?.mimeType || 'application/octet-stream',
         { signal }
@@ -7723,6 +7775,145 @@ async function logNearbyDuckingPairingEvent(event = {}) {
   }
 }
 
+const SHARE_SPEECH_MODEL_LABEL = 'Share Speech Model with Paired Device'
+const SHARED_INFERENCE_PRESENCE_INTERVAL_MS = 5000
+
+function useSharedSpeechModelLabel() {
+  const host = sharedInferenceClient?.currentHost?.()
+  return host
+    ? `Use Speech Model on ${host.deviceName || host.address}`
+    : "Use Paired Device's Speech Model"
+}
+
+function sharedInferencePairingReady() {
+  return Boolean(nearbyDucking && nearbyDuckingEnabled && effectiveNearbyDuckingConfig().sharedSecret)
+}
+
+async function stopSharedInference() {
+  if (sharedInferencePresenceTimer) {
+    clearInterval(sharedInferencePresenceTimer)
+    sharedInferencePresenceTimer = null
+  }
+  const server = sharedInferenceServer
+  sharedInferenceServer = null
+  sharedInferenceClient = null
+  if (server) {
+    // Tell peers right away so they fall back to their own model.
+    nearbyDucking?.sendPresence?.({ inferencePort: 0 })
+    await server.dispose().catch((error) => {
+      console.error('[dictray] Failed to stop shared inference:', error?.message || error)
+    })
+  }
+}
+
+// Host and client both ride on nearby pairing: same secret, same LAN channel.
+async function restartSharedInference() {
+  await stopSharedInference()
+  if (!sharedInferencePairingReady()) {
+    return
+  }
+  const { sharedSecret, deviceName } = effectiveNearbyDuckingConfig()
+
+  if (sharedInferenceHostEnabled) {
+    const server = new SharedInferenceServer({
+      sharedSecret,
+      deviceName: nearbyDucking?.config?.deviceName || deviceName,
+      port: Number(process.env.DICTRAY_SHARED_INFERENCE_PORT) || SHARED_INFERENCE_DEFAULT_PORT,
+      transcribe: (audio, contentType, options) => speech.transcribeAudioBuffer(audio, contentType, options),
+      health: () => speech.checkSttHealth(),
+      logger: (message) => console.log(message)
+    })
+    try {
+      const port = await server.start()
+      sharedInferenceServer = server
+      const announce = () => nearbyDucking?.sendPresence?.({ inferencePort: port })
+      announce()
+      sharedInferencePresenceTimer = setInterval(announce, SHARED_INFERENCE_PRESENCE_INTERVAL_MS)
+      console.log(`[dictray] Sharing the speech model with paired devices on TCP port ${port}.`)
+    } catch (error) {
+      console.error('[dictray] Failed to share the speech model:', error?.message || error)
+      showNotification(APP_NAME, `Could not share the speech model: ${error?.message || error}`)
+    }
+  }
+
+  if (sharedInferenceClientEnabled) {
+    sharedInferenceClient = new SharedInferenceClient({
+      sharedSecret,
+      deviceName: nearbyDucking?.config?.deviceName || deviceName,
+      hostStaleMs: SHARED_INFERENCE_PRESENCE_INTERVAL_MS * 4,
+      logger: (message) => {
+        console.log(message)
+        rebuildMenu()
+      }
+    })
+  }
+}
+
+async function handleNearbyPresence(event = {}) {
+  if (!sharedInferenceClient) {
+    return
+  }
+  if (event.inferencePort > 0) {
+    sharedInferenceClient.setHost({
+      address: event.address,
+      port: event.inferencePort,
+      deviceId: event.deviceId,
+      deviceName: event.deviceName
+    })
+    return
+  }
+  if (sharedInferenceClient.host?.deviceId === event.deviceId) {
+    sharedInferenceClient.forgetHost()
+    console.log(`[dictray] ${event.deviceName || 'Paired device'} stopped sharing its speech model.`)
+    rebuildMenu()
+  }
+}
+
+// Uses the paired host when one is announcing, and this device's own model
+// otherwise or when the host fails.
+async function transcribeDictationAudio(audioBuffer, contentType, options = {}) {
+  const client = sharedInferenceClient
+  if (client?.isAvailable?.()) {
+    try {
+      const local = runtimeConfig?.stt?.local || {}
+      const result = await client.transcribe(audioBuffer, contentType, {
+        language: String(local.language || ''),
+        initialPrompt: String(local.initialPrompt || ''),
+        signal: options?.signal,
+        timeoutMs: Number(runtimeConfig?.stt?.timeoutMs) || 120000
+      })
+      console.log(`[dictray] Transcribed on ${result.sharedInferenceHost} in ${result.timingsMs.total} ms.`)
+      return result
+    } catch (error) {
+      if (isAbortError(error) || options?.signal?.aborted) {
+        throw error
+      }
+      console.error(`[dictray] Shared inference failed, using this device's model: ${error?.message || error}`)
+    }
+  }
+  return speech.transcribeAudioBuffer(audioBuffer, contentType, options)
+}
+
+async function updateSharedInferenceHost(value) {
+  sharedInferenceHostEnabled = Boolean(value)
+  await saveTraySettings()
+  await restartSharedInference()
+  rebuildMenu()
+  if (sharedInferenceHostEnabled && !sharedInferencePairingReady()) {
+    showNotification(APP_NAME, 'Enable Nearby Ducking and pair a device first; the speech model is shared only with paired devices.')
+  }
+}
+
+async function updateSharedInferenceClient(value) {
+  sharedInferenceClientEnabled = Boolean(value)
+  await saveTraySettings()
+  await restartSharedInference()
+  rebuildMenu()
+  if (sharedInferenceClientEnabled && !sharedInferencePairingReady()) {
+    showNotification(APP_NAME, 'Enable Nearby Ducking and pair with the device sharing its speech model first.')
+  }
+}
+
 async function restartNearbyDucking() {
   const previous = nearbyDucking
   nearbyDucking = null
@@ -7737,6 +7928,7 @@ async function restartNearbyDucking() {
 
   const config = effectiveNearbyDuckingConfig()
   if (!config.enabled) {
+    await restartSharedInference()
     return
   }
 
@@ -7746,6 +7938,7 @@ async function restartNearbyDucking() {
     onRemoteStart: duckSystemVolumeForNearbyPeer,
     onRemoteHeartbeat: refreshNearbyDuckingHeartbeat,
     onRemoteStop: restoreSystemVolumeAfterNearbyDucking,
+    onRemotePresence: handleNearbyPresence,
     onPairingComplete: completeNearbyDuckingPairing,
     onPairingEvent: logNearbyDuckingPairingEvent,
     logger: (message) => {
@@ -7754,6 +7947,7 @@ async function restartNearbyDucking() {
   })
   await nearbyDucking.start()
   console.log(`[dictray] Nearby ducking enabled on UDP port ${config.port}.`)
+  await restartSharedInference()
 }
 
 async function applyRuntimeConfig(nextConfig, { loadPersistentState = false } = {}) {
@@ -7932,6 +8126,7 @@ async function performQuitCleanup() {
       console.error('[dictray] Failed to dispose nearby ducking during quit:', error?.message || error)
     })
     nearbyDucking = null
+    await stopSharedInference().catch(() => null)
 
     if (volumeDuckState) {
       isRestoringVolumeForQuit = true

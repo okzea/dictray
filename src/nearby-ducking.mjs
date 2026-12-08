@@ -47,7 +47,10 @@ function signingPayload(message) {
     deviceId: message.deviceId,
     deviceName: message.deviceName,
     ts: message.ts,
-    level: message.level
+    level: message.level,
+    // Only presence messages carry it; JSON.stringify drops it when undefined,
+    // so ducking signatures stay compatible with older peers.
+    inferencePort: message.inferencePort
   })
 }
 
@@ -90,6 +93,7 @@ export class NearbyDuckingService {
     onRemoteStart = async () => {},
     onRemoteHeartbeat = async () => {},
     onRemoteStop = async () => {},
+    onRemotePresence = async () => {},
     onPairingComplete = async () => {},
     onPairingEvent = async () => {},
     logger = () => {}
@@ -99,6 +103,7 @@ export class NearbyDuckingService {
     this.onRemoteStart = onRemoteStart
     this.onRemoteHeartbeat = onRemoteHeartbeat
     this.onRemoteStop = onRemoteStop
+    this.onRemotePresence = onRemotePresence
     this.onPairingComplete = onPairingComplete
     this.onPairingEvent = onPairingEvent
     this.logger = logger
@@ -204,6 +209,26 @@ export class NearbyDuckingService {
     this.stopHeartbeat()
     this.send('stop', level, eventId)
     this.activeEventId = ''
+  }
+
+  // Tells paired devices what this one offers (today: a shared speech model).
+  sendPresence({ inferencePort } = {}) {
+    if (!this.socket || !this.config.enabled || !this.config.sharedSecret) {
+      return
+    }
+    const message = {
+      protocol: PROTOCOL,
+      version: VERSION,
+      type: 'presence',
+      eventId: randomId(),
+      deviceId: this.config.deviceId,
+      deviceName: this.config.deviceName,
+      ts: nowMs(),
+      level: 0,
+      inferencePort: Number(inferencePort) || 0
+    }
+    message.signature = signMessage(message, this.config.sharedSecret)
+    this.sendRaw(message)
   }
 
   beginPairingHost({ ttlMs = 120000 } = {}) {
@@ -402,6 +427,16 @@ export class NearbyDuckingService {
         return
       case 'stop':
         await this.onRemoteStop(event)
+        return
+      case 'presence':
+        // Presence must be signed: it tells us where to send audio.
+        if (!this.config.sharedSecret) {
+          return
+        }
+        await this.onRemotePresence({
+          ...event,
+          inferencePort: Number(message.inferencePort) || 0
+        })
         return
       default:
         return
