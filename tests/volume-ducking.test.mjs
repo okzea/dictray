@@ -137,3 +137,21 @@ test('crash recovery leaves a volume the user has since changed', async () => {
   assert.equal(await next.recoverAfterCrash(), false)
   assert.equal(bridge.state.level, 0.6)
 })
+
+test('an output with no adjustable volume is left alone and does not wedge the duck', async () => {
+  const bridge = fakeBridge(0.8)
+  const realGet = bridge.getState
+  bridge.getState = async () => {
+    throw new Error('no adjustable volume')
+  }
+  const duck = new VolumeDuckCoordinator({ bridge })
+  await assert.rejects(duck.acquire('local', 0.3))
+  await duck.release('local')
+  assert.deepEqual(bridge.sets, [])
+
+  bridge.getState = realGet
+  await duck.acquire('local', 0.3)
+  assert.equal(bridge.state.level, 0.3)
+  await duck.release('local')
+  assert.equal(bridge.state.level, 0.8)
+})
