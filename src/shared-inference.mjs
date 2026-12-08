@@ -13,7 +13,12 @@ import http from 'node:http'
 export const SHARED_INFERENCE_DEFAULT_PORT = 47322
 const PROTOCOL = 'dictray.shared-inference.v1'
 const MAX_CLOCK_SKEW_MS = 120000
-const MAX_AUDIO_BYTES = 64 * 1024 * 1024
+// A two-minute 16 kHz mono WAV is about 4 MB; compressed captures are smaller.
+const MAX_AUDIO_BYTES = 24 * 1024 * 1024
+const MAX_RESPONSE_BYTES = 1024 * 1024
+// The body is read before it can be authenticated, so cap how many strangers
+// can make the host buffer one at a time.
+const MAX_CONNECTIONS = 8
 const MAX_META_BYTES = 64 * 1024
 // Health answers within this even when the model is busy or loading, so a
 // client deciding whether to use the host is never stuck behind a dictation.
@@ -111,8 +116,11 @@ export class SharedInferenceServer {
     const server = http.createServer((request, response) => {
       void this.handle(request, response)
     })
-    // Long dictations on a busy host can take a while to transcribe.
-    server.requestTimeout = 180000
+    // Uploads are small and on the LAN; a slow sender is holding a slot.
+    // (requestTimeout covers receiving the request, not transcribing it.)
+    server.requestTimeout = 30000
+    server.headersTimeout = 10000
+    server.maxConnections = MAX_CONNECTIONS
     await new Promise((resolve, reject) => {
       server.once('error', reject)
       server.listen(this.port, this.host, () => {
@@ -150,7 +158,8 @@ export class SharedInferenceServer {
   }
 
   reply(response, statusCode, meta) {
-    const body = sealFrame(this.key, meta, Buffer.alloc(0), 'response')
+    // Naming the request's nonce makes a recorded reply useless for any other request.
+    const body = sealFrame(this.key, { ...meta, requestNonce: response.requestNonce || '' }, Buffer.alloc(0), 'response')
     response.writeHead(statusCode, {
       'content-type': 'application/octet-stream',
       'content-length': body.length
@@ -161,6 +170,13 @@ export class SharedInferenceServer {
   async handle(request, response) {
     if (request.method !== 'POST' || request.url !== '/v1') {
       response.writeHead(404).end()
+      return
+    }
+
+    const declared = Number(request.headers['content-length'])
+    if (Number.isFinite(declared) && declared > MAX_AUDIO_BYTES + MAX_META_BYTES + 64) {
+      response.writeHead(413, { connection: 'close' }).end()
+      request.destroy()
       return
     }
 
@@ -177,6 +193,7 @@ export class SharedInferenceServer {
     const { meta, payload } = opened
     const ts = Number(meta?.ts)
     const nonce = String(meta?.nonce || '')
+    response.requestNonce = nonce
     if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > MAX_CLOCK_SKEW_MS || !nonce || !this.rememberNonce(nonce)) {
       this.reply(response, 409, { ok: false, error: 'Stale or replayed request; check both clocks.' })
       return
@@ -242,8 +259,10 @@ export class SharedInferenceServer {
 }
 
 /**
- * Sends audio to a paired host. The host's address comes from its presence
- * messages; setHost() keeps it current and forgets it once announcements stop.
+ * Sends audio to a paired host. Hosts come from presence messages, which only
+ * say where to look: a host is used once it has answered a sealed health
+ * check bound to a fresh nonce, which only a device holding the pairing secret
+ * can do. A replayed or spoofed presence therefore never receives audio.
  */
 export class SharedInferenceClient {
   constructor({ sharedSecret, deviceName = '', hostStaleMs = 20000, logger = () => {} } = {}) {
@@ -251,30 +270,65 @@ export class SharedInferenceClient {
     this.deviceName = String(deviceName || '').trim()
     this.hostStaleMs = hostStaleMs
     this.logger = logger
+    // The verified host in use, and one being checked before it may replace it.
     this.host = null
+    this.candidate = null
   }
 
+  // Returns the verification promise (resolves true once the host is usable).
   setHost({ address, port, deviceId = '', deviceName = '' } = {}) {
     const cleanAddress = String(address || '').trim()
     const cleanPort = Number(port)
-    if (!cleanAddress || !Number.isInteger(cleanPort) || cleanPort <= 0 || cleanPort > 65535) {
-      return
+    if (!this.key || !cleanAddress || !Number.isInteger(cleanPort) || cleanPort <= 0 || cleanPort > 65535) {
+      return Promise.resolve(false)
     }
-    const previous = this.host
-    this.host = {
+    const info = {
       address: cleanAddress,
       port: cleanPort,
       deviceId: String(deviceId || '').trim(),
       deviceName: String(deviceName || '').trim(),
       seenAt: Date.now()
     }
-    if (!previous || previous.address !== cleanAddress || previous.port !== cleanPort) {
-      this.logger(`[dictray] Shared inference host found: ${this.host.deviceName || cleanAddress} at ${cleanAddress}:${cleanPort}.`)
+    const same = (host) => host && host.address === cleanAddress && host.port === cleanPort
+    if (same(this.host)) {
+      this.host.seenAt = info.seenAt
+      this.host.reportedQuiet = false
+      return Promise.resolve(true)
+    }
+    if (same(this.candidate)) {
+      return this.candidate.verifying
+    }
+    const candidate = { ...info }
+    candidate.verifying = this.verify(candidate).then((ok) => {
+      if (this.candidate !== candidate) {
+        return false
+      }
+      this.candidate = null
+      if (!ok) {
+        return false
+      }
+      delete candidate.verifying
+      this.host = candidate
+      this.logger(`[dictray] Shared inference host found: ${candidate.deviceName || cleanAddress} at ${cleanAddress}:${cleanPort}.`)
+      return true
+    })
+    this.candidate = candidate
+    return candidate.verifying
+  }
+
+  async verify(candidate) {
+    try {
+      await this.requestOnce({ action: 'health' }, Buffer.alloc(0), { timeoutMs: 3000 }, candidate)
+      return true
+    } catch (error) {
+      this.logger(`[dictray] Ignoring shared inference host at ${candidate.address}:${candidate.port}: ${error?.message || error}`)
+      return false
     }
   }
 
   forgetHost() {
     this.host = null
+    this.candidate = null
   }
 
   currentHost() {
@@ -296,8 +350,12 @@ export class SharedInferenceClient {
   }
 
   async request(meta, payload = Buffer.alloc(0), options = {}) {
+    const host = this.currentHost()
+    if (!host) {
+      throw new Error('No paired device is sharing its speech model.')
+    }
     try {
-      return await this.requestOnce(meta, payload, options)
+      return await this.requestOnce(meta, payload, options, host)
     } catch (error) {
       // A pooled connection to a host that restarted fails at once; one fresh
       // attempt (with a new nonce) is safe since the host never saw the first.
@@ -305,19 +363,16 @@ export class SharedInferenceClient {
       if (!['ECONNRESET', 'UND_ERR_SOCKET', 'EPIPE'].includes(code) || options?.signal?.aborted) {
         throw error
       }
-      return await this.requestOnce(meta, payload, options)
+      return await this.requestOnce(meta, payload, options, host)
     }
   }
 
-  async requestOnce(meta, payload = Buffer.alloc(0), { timeoutMs = 120000, signal = null } = {}) {
-    const host = this.currentHost()
-    if (!host) {
-      throw new Error('No paired device is sharing its speech model.')
-    }
+  async requestOnce(meta, payload, { timeoutMs = 120000, signal = null } = {}, host) {
+    const nonce = crypto.randomBytes(16).toString('hex')
     const frame = sealFrame(this.key, {
       ...meta,
       ts: Date.now(),
-      nonce: crypto.randomBytes(16).toString('hex'),
+      nonce,
       deviceName: this.deviceName
     }, payload, 'request')
 
@@ -334,8 +389,12 @@ export class SharedInferenceClient {
     if (response.status === 401) {
       throw new Error(`${host.deviceName || host.address} rejected the request; pair the devices again.`)
     }
-    const body = Buffer.from(await response.arrayBuffer())
-    const { meta: reply } = openFrame(this.key, body, 'response')
+    const { meta: reply } = openFrame(this.key, await readCappedBody(response, MAX_RESPONSE_BYTES), 'response')
+    // A sealed reply recorded earlier would open fine; only one naming this
+    // request's nonce is an answer to it.
+    if (reply?.requestNonce !== nonce) {
+      throw new Error('Shared inference reply does not match the request.')
+    }
     if (!response.ok || !reply?.ok) {
       throw new Error(String(reply?.error || `Shared inference failed with ${response.status}.`))
     }
@@ -366,4 +425,22 @@ export class SharedInferenceClient {
       }
     }
   }
+}
+
+async function readCappedBody(response, limit) {
+  const declared = Number(response.headers.get('content-length'))
+  if (Number.isFinite(declared) && declared > limit) {
+    await response.body?.cancel().catch(() => null)
+    throw new Error('Shared inference reply is too large.')
+  }
+  const chunks = []
+  let size = 0
+  for await (const chunk of response.body || []) {
+    size += chunk.length
+    if (size > limit) {
+      throw new Error('Shared inference reply is too large.')
+    }
+    chunks.push(Buffer.from(chunk))
+  }
+  return Buffer.concat(chunks)
 }

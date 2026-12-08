@@ -5,6 +5,9 @@ import os from 'node:os'
 const PROTOCOL = 'dictray.nearby-ducking'
 const VERSION = 1
 const BROADCAST_HOST = '255.255.255.255'
+// Signed messages older or newer than this are dropped, and each one is
+// accepted once; generous, since peer clocks are only roughly in sync.
+const MAX_MESSAGE_AGE_MS = 5 * 60 * 1000
 
 // 255.255.255.255 leaves through one interface only on multi-homed Windows
 // machines, and macOS does not loop it back locally; each IPv4 interface's
@@ -139,6 +142,7 @@ export class NearbyDuckingService {
     this.pendingHostPairing = null
     this.pendingJoinPairing = null
     this.completedHostPairing = null
+    this.seenMessages = new Map()
     this.pairingOffers = new Map()
     this.started = false
   }
@@ -494,7 +498,38 @@ export class NearbyDuckingService {
       return this.config.allowUnsigned && !message.signature
     }
 
-    return signaturesMatch(signMessage(message, secret), message.signature)
+    if (!signaturesMatch(signMessage(message, secret), message.signature)) {
+      return false
+    }
+    const ts = Number(message.ts)
+    if (!Number.isFinite(ts) || Math.abs(nowMs() - ts) > MAX_MESSAGE_AGE_MS) {
+      return false
+    }
+    // Copies arrive through several broadcast addresses, and a recorded
+    // message can be replayed by anyone on the LAN: handle each one once.
+    return this.firstSighting(`${message.type}|${message.deviceId}|${message.eventId}|${ts}`)
+  }
+
+  firstSighting(key) {
+    const now = nowMs()
+    if (this.seenMessages.size > 512) {
+      for (const [seenKey, seenAt] of this.seenMessages) {
+        if (now - seenAt > MAX_MESSAGE_AGE_MS * 2) {
+          this.seenMessages.delete(seenKey)
+        }
+      }
+    }
+    if (this.seenMessages.has(key)) {
+      return false
+    }
+    this.seenMessages.set(key, now)
+    return true
+  }
+
+  // Takes the secret from a pairing that just completed without restarting
+  // the socket, so a resend of the pairing accept still goes out.
+  adoptSharedSecret(sharedSecret) {
+    this.config.sharedSecret = String(sharedSecret || '').trim()
   }
 
   isPairingMessage(message) {

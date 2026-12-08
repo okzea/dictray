@@ -5695,10 +5695,18 @@ async function completeNearbyDuckingPairing(result = {}) {
   if (!secret) {
     return
   }
+  const wasEnabled = nearbyDuckingEnabled
   nearbyDuckingEnabled = true
   nearbyDuckingSharedSecret = secret
   await saveTraySettings()
-  await restartNearbyDucking()
+  if (nearbyDucking && wasEnabled) {
+    // Restarting would drop the service that still has to resend the pairing
+    // accept if the first one was lost.
+    nearbyDucking.adoptSharedSecret(secret)
+    await restartSharedInference()
+  } else {
+    await restartNearbyDucking()
+  }
   rebuildMenu()
   const peerName = String(result?.peerDeviceName || result?.peerDeviceId || 'nearby device').trim()
   showNotification(APP_NAME, `Nearby ducking paired with ${compactText(peerName, 48)}.`)
@@ -7452,10 +7460,11 @@ function startHotkeyBridge() {
       return
     }
     if (process.platform === 'darwin' && code === HOTKEY_BRIDGE_PERMISSION_EXIT_CODE) {
+      const fallbackRegistered = registerPressOnlyHotkey()
       if (!hotkeyBridgeAwaitingPermission) {
         hotkeyBridgeAwaitingPermission = true
         console.warn('[dictray] Hold-to-talk needs Accessibility permission; checking again every 30 s.')
-        if (registerPressOnlyHotkey()) {
+        if (fallbackRegistered) {
           showNotification(APP_NAME, 'Hold-to-talk needs Accessibility permission. Using press-to-toggle until it is granted.')
         } else {
           showNotification(APP_NAME, 'The dictation shortcut needs Accessibility permission for DicTray in System Settings.')
@@ -7467,6 +7476,9 @@ function startHotkeyBridge() {
       hotkeyBridgeRestartTimer = setTimeout(() => {
         hotkeyBridgeRestartTimer = null
         if (!isQuitting) {
+          // If permission was granted the bridge owns the key now; if not, it
+          // exits again and the fallback is registered again above.
+          globalShortcut.unregister(trayHotkey)
           startHotkeyBridge()
         }
       }, HOTKEY_BRIDGE_PERMISSION_RETRY_MS)
@@ -7836,7 +7848,19 @@ async function stopSharedInference() {
 }
 
 // Host and client both ride on nearby pairing: same secret, same LAN channel.
-async function restartSharedInference() {
+let sharedInferenceRestart = Promise.resolve()
+
+// Toggles, pairing and nearby restarts can all ask at once; overlapping runs
+// would race for the port or leak the presence timer.
+function restartSharedInference() {
+  const run = sharedInferenceRestart.then(() => restartSharedInferenceNow())
+  sharedInferenceRestart = run.catch((error) => {
+    console.error('[dictray] Shared inference restart failed:', error?.message || error)
+  })
+  return run
+}
+
+async function restartSharedInferenceNow() {
   await stopSharedInference()
   if (!sharedInferencePairingReady()) {
     return
@@ -7883,7 +7907,9 @@ async function handleNearbyPresence(event = {}) {
     return
   }
   if (event.inferencePort > 0) {
-    sharedInferenceClient.setHost({
+    // Only used once it answers a sealed health check: a spoofed or replayed
+    // presence cannot redirect audio.
+    void sharedInferenceClient.setHost({
       address: event.address,
       port: event.inferencePort,
       deviceId: event.deviceId,
@@ -7914,7 +7940,8 @@ async function transcribeDictationAudio(audioBuffer, contentType, options = {}) 
       console.log(`[dictray] Transcribed on ${result.sharedInferenceHost} in ${result.timingsMs.total} ms.`)
       return result
     } catch (error) {
-      if (isAbortError(error) || options?.signal?.aborted) {
+      // A host timeout also reads as "aborted"; only the user's cancel ends here.
+      if (options?.signal?.aborted) {
         throw error
       }
       console.error(`[dictray] Shared inference failed, using this device's model: ${error?.message || error}`)
@@ -8151,11 +8178,11 @@ async function performQuitCleanup() {
     await speech?.dispose?.().catch((error) => {
       console.error('[dictray] Failed to dispose speech runtime during quit:', error?.message || error)
     })
+    await stopSharedInference().catch(() => null)
     await nearbyDucking?.dispose?.().catch((error) => {
       console.error('[dictray] Failed to dispose nearby ducking during quit:', error?.message || error)
     })
     nearbyDucking = null
-    await stopSharedInference().catch(() => null)
 
     if (volumeDuckState) {
       isRestoringVolumeForQuit = true

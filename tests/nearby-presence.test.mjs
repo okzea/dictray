@@ -72,3 +72,30 @@ test('pairing completes on both sides even when the host accept is lost', async 
     await joiner.dispose()
   }
 })
+
+test('a replayed presence message is handled only once', async () => {
+  const heard = []
+  const host = service('pc', 'secret')
+  const peer = service('mac', 'secret', async (event) => heard.push(event))
+  await host.start()
+  await peer.start()
+  try {
+    const captured = []
+    const sendRaw = host.sendRaw.bind(host)
+    host.sendRaw = (message) => {
+      captured.push(message)
+      sendRaw(message)
+    }
+    host.sendPresence({ inferencePort: 47322 })
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    const first = heard.length
+    assert.ok(first >= 1)
+    sendRaw(captured[0])
+    sendRaw(captured[0])
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    assert.equal(heard.length, 1)
+  } finally {
+    await host.dispose()
+    await peer.dispose()
+  }
+})
