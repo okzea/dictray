@@ -69,6 +69,7 @@ import {
   sttModelPreferenceOptions
 } from '../src/stt-preferences.mjs'
 import { SystemVolumeBridge } from '../src/system-volume.mjs'
+import { VolumeDuckCoordinator } from '../src/volume-ducking.mjs'
 import { UiAutomationBridge } from '../src/ui-automation.mjs'
 
 const HOST_RUNTIME = await loadHostRuntime()
@@ -206,6 +207,8 @@ const VOICE_OVERLAY_WIDTH = 292
 const VOICE_OVERLAY_HEIGHT = 78
 const VOICE_OVERLAY_MARGIN = 18
 const VOLUME_DUCK_DELAY_MS = 260
+const LOCAL_DUCK_HOLDER = 'local'
+const REMOTE_DUCK_HOLDER_PREFIX = 'remote:'
 const UPDATE_CHECK_STARTUP_DELAY_MS = 15000
 const VOICE_OVERLAY_GAP = 14
 const VOICE_OVERLAY_IDLE_HIDE_DELAY_MS = 1800
@@ -253,7 +256,6 @@ let voiceStateNoticeClearTimer = null
 let voiceOverlayFocusedBounds = null
 let voiceOverlayFocusedBoundsRefresh = null
 let isQuitting = false
-let isRestoringVolumeForQuit = false
 let quitCleanupPromise = null
 let quitCleanupComplete = false
 let gnomePanelPollTimer = null
@@ -371,10 +373,9 @@ let sttKeepWarmInFlight = false
 let runtimeReloadInFlight = null
 let lastSttDiagnosticSignature = ''
 let lastSttHealthLogSignature = ''
-let volumeDuckState = null
+let volumeDucking = null
 let volumeDuckSessionId = 0
-let nearbyRemoteDuckState = null
-let nearbyRemoteRestoreTimer = null
+const nearbyRemoteRestoreTimers = new Map()
 let dailyCharacterStats = {
   days: {}
 }
@@ -5089,67 +5090,19 @@ function normalizeVolumeDuckOptions(input = {}) {
   }
 }
 
+function volumeDuckingSupported() {
+  return ['win32', 'linux', 'darwin'].includes(process.platform) && Boolean(volumeDucking)
+}
+
 async function duckSystemVolumeForPushToTalk(input = {}) {
-  const { force, sessionId } = normalizeVolumeDuckOptions(input)
-  const stale = () => !volumeDuckSessionIsCurrent(sessionId)
-
-  if (!['win32', 'linux', 'darwin'].includes(process.platform) || !systemVolume || !duckingEnabled || stale()) {
-    return
-  }
-  if (volumeDuckState && !force) {
+  const { sessionId } = normalizeVolumeDuckOptions(input)
+  if (!volumeDuckingSupported() || !duckingEnabled || !volumeDuckSessionIsCurrent(sessionId)) {
     return
   }
 
-  let previousForRestore = null
   try {
-    if (volumeDuckState && force) {
-      if (stale()) {
-        return
-      }
-      await systemVolume.setState({
-        level: duckingLevel,
-        muted: false
-      })
-      return
-    }
-
-    const state = await systemVolume.getState()
-    if (stale()) {
-      return
-    }
-
-    const currentLevel = clampUnitInterval(Number(state?.level))
-    const currentMuted = Boolean(state?.muted)
-    if (currentMuted || currentLevel <= duckingLevel) {
-      return
-    }
-
-    previousForRestore = {
-      level: currentLevel,
-      muted: currentMuted
-    }
-    volumeDuckState = previousForRestore
-    if (stale()) {
-      if (volumeDuckState === previousForRestore) {
-        volumeDuckState = null
-      }
-      return
-    }
-
-    await systemVolume.setState({
-      level: duckingLevel,
-      muted: false
-    })
-    if (stale() && (volumeDuckState === previousForRestore || !volumeDuckState)) {
-      await systemVolume.setState(previousForRestore)
-      if (volumeDuckState === previousForRestore) {
-        volumeDuckState = null
-      }
-    }
+    await volumeDucking.acquire(LOCAL_DUCK_HOLDER, duckingLevel)
   } catch (error) {
-    if (!force && !previousForRestore) {
-      volumeDuckState = null
-    }
     console.error(`[dictray] Failed to duck system volume: ${error?.message || error}`)
   }
 }
@@ -5170,106 +5123,61 @@ function notifyNearbyDuckingStop() {
   }
 }
 
-function clearNearbyRemoteRestoreTimer() {
-  if (nearbyRemoteRestoreTimer) {
-    clearTimeout(nearbyRemoteRestoreTimer)
-    nearbyRemoteRestoreTimer = null
+function nearbyDuckHolder(event = {}) {
+  return `${REMOTE_DUCK_HOLDER_PREFIX}${String(event?.deviceId || '').trim() || 'unknown'}`
+}
+
+function clearNearbyRemoteRestoreTimer(holder = '') {
+  const holders = holder ? [holder] : [...nearbyRemoteRestoreTimers.keys()]
+  for (const key of holders) {
+    clearTimeout(nearbyRemoteRestoreTimers.get(key))
+    nearbyRemoteRestoreTimers.delete(key)
   }
 }
 
+// A peer that vanishes without sending stop (sleep, crash, Wi-Fi drop) releases
+// its duck once its heartbeats stop arriving.
 function scheduleNearbyRemoteRestore(event = {}) {
-  clearNearbyRemoteRestoreTimer()
+  const holder = nearbyDuckHolder(event)
+  clearNearbyRemoteRestoreTimer(holder)
   const timeoutMs = Math.max(3000, Number(event?.staleTimeoutMs || runtimeConfig?.nearbyDucking?.staleTimeoutMs || 12000))
-  nearbyRemoteRestoreTimer = setTimeout(() => {
+  nearbyRemoteRestoreTimers.set(holder, setTimeout(() => {
     void restoreSystemVolumeAfterNearbyDucking(event).catch(() => null)
-  }, timeoutMs)
+  }, timeoutMs))
 }
 
 async function duckSystemVolumeForNearbyPeer(event = {}) {
-  if (!['win32', 'linux', 'darwin'].includes(process.platform) || !systemVolume || !duckingEnabled) {
+  if (!volumeDuckingSupported() || !duckingEnabled) {
     return
   }
 
-  const level = normalizeDuckingLevel(event?.level ?? duckingLevel)
+  scheduleNearbyRemoteRestore(event)
   try {
-    if (nearbyRemoteDuckState) {
-      nearbyRemoteDuckState = {
-        ...nearbyRemoteDuckState,
-        eventId: String(event?.eventId || nearbyRemoteDuckState.eventId || '').trim(),
-        deviceId: String(event?.deviceId || nearbyRemoteDuckState.deviceId || '').trim(),
-        deviceName: String(event?.deviceName || nearbyRemoteDuckState.deviceName || '').trim(),
-        targetLevel: level
-      }
-      await systemVolume.setState({
-        level,
-        muted: false
-      })
-      scheduleNearbyRemoteRestore(event)
-      return
-    }
-
-    if (volumeDuckState) {
-      scheduleNearbyRemoteRestore(event)
-      return
-    }
-
-    const state = await systemVolume.getState()
-    const currentLevel = clampUnitInterval(Number(state?.level))
-    const currentMuted = Boolean(state?.muted)
-    if (currentMuted || currentLevel <= level) {
-      return
-    }
-
-    nearbyRemoteDuckState = {
-      eventId: String(event?.eventId || '').trim(),
-      deviceId: String(event?.deviceId || '').trim(),
-      deviceName: String(event?.deviceName || '').trim(),
-      previousLevel: currentLevel,
-      muted: currentMuted,
-      targetLevel: level
-    }
-    await systemVolume.setState({
-      level,
-      muted: false
-    })
-    scheduleNearbyRemoteRestore(event)
+    await volumeDucking.acquire(nearbyDuckHolder(event), normalizeDuckingLevel(event?.level ?? duckingLevel))
   } catch (error) {
-    nearbyRemoteDuckState = null
-    clearNearbyRemoteRestoreTimer()
     console.error(`[dictray] Failed to duck system volume for nearby peer: ${error?.message || error}`)
   }
 }
 
 async function refreshNearbyDuckingHeartbeat(event = {}) {
-  if (!nearbyRemoteDuckState) {
-    await duckSystemVolumeForNearbyPeer(event)
-    return
-  }
-  scheduleNearbyRemoteRestore(event)
+  await duckSystemVolumeForNearbyPeer(event)
 }
 
-async function restoreSystemVolumeAfterNearbyDucking(event = {}) {
-  if (!['win32', 'linux', 'darwin'].includes(process.platform) || !systemVolume || !nearbyRemoteDuckState) {
-    return
-  }
-
-  const expectedEventId = String(event?.eventId || '').trim()
-  if (expectedEventId && nearbyRemoteDuckState.eventId && expectedEventId !== nearbyRemoteDuckState.eventId) {
-    return
-  }
-
-  const previous = nearbyRemoteDuckState
-  nearbyRemoteDuckState = null
-  clearNearbyRemoteRestoreTimer()
-  if (volumeDuckState) {
+// With an event, releases that peer; without one, every peer.
+async function restoreSystemVolumeAfterNearbyDucking(event = null) {
+  if (!volumeDuckingSupported()) {
     return
   }
 
   try {
-    await systemVolume.setState({
-      level: previous.previousLevel,
-      muted: previous.muted
-    })
+    if (event) {
+      const holder = nearbyDuckHolder(event)
+      clearNearbyRemoteRestoreTimer(holder)
+      await volumeDucking.release(holder)
+      return
+    }
+    clearNearbyRemoteRestoreTimer()
+    await volumeDucking.releaseMatching((holder) => holder.startsWith(REMOTE_DUCK_HOLDER_PREFIX))
   } catch (error) {
     console.error(`[dictray] Failed to restore system volume after nearby ducking: ${error?.message || error}`)
   }
@@ -5278,17 +5186,12 @@ async function restoreSystemVolumeAfterNearbyDucking(event = {}) {
 async function restoreSystemVolumeAfterPushToTalk() {
   volumeDuckSessionId += 1
   notifyNearbyDuckingStop()
-  if (!['win32', 'linux', 'darwin'].includes(process.platform) || !systemVolume || !volumeDuckState) {
+  if (!volumeDuckingSupported()) {
     return
   }
 
-  const previous = volumeDuckState
-  volumeDuckState = null
   try {
-    await systemVolume.setState({
-      level: previous.level,
-      muted: previous.muted
-    })
+    await volumeDucking.release(LOCAL_DUCK_HOLDER)
   } catch (error) {
     console.error(`[dictray] Failed to restore system volume: ${error?.message || error}`)
   }
@@ -5606,7 +5509,7 @@ async function updateDuckingEnabled(value) {
 
   showNotification(APP_NAME, `Output ducking enabled. Target volume: ${duckingPercentLabel()}.`)
   if (voiceState.phase === 'listening') {
-    await duckSystemVolumeForPushToTalk(Boolean(volumeDuckState)).catch(() => null)
+    await duckSystemVolumeForPushToTalk().catch(() => null)
   }
 }
 
@@ -5621,7 +5524,7 @@ async function updateDuckingLevel(value) {
 
   showNotification(APP_NAME, `Output ducking set to ${duckingPercentLabel()} while recording.`)
   if (voiceState.phase === 'listening') {
-    await duckSystemVolumeForPushToTalk(Boolean(volumeDuckState)).catch(() => null)
+    await duckSystemVolumeForPushToTalk().catch(() => null)
   }
 }
 
@@ -7732,8 +7635,7 @@ async function restartNearbyDucking() {
     })
   }
 
-  clearNearbyRemoteRestoreTimer()
-  nearbyRemoteDuckState = null
+  await restoreSystemVolumeAfterNearbyDucking()
 
   const config = effectiveNearbyDuckingConfig()
   if (!config.enabled) {
@@ -7830,6 +7732,14 @@ async function bootstrap() {
   }
   await applyRuntimeConfig(await loadConfig(), { loadPersistentState: true })
   systemVolume = new SystemVolumeBridge()
+  volumeDucking = new VolumeDuckCoordinator({
+    bridge: systemVolume,
+    baselinePath: stateDir ? path.join(stateDir, 'volume-duck.json') : '',
+    logger: (message) => console.log(message)
+  })
+  if (['win32', 'linux', 'darwin'].includes(process.platform)) {
+    void volumeDucking.recoverAfterCrash().catch(() => null)
+  }
   await restartNearbyDucking()
   uiAutomation = new UiAutomationBridge()
   earconPlayer = createEarconPlayer({
@@ -7933,14 +7843,8 @@ async function performQuitCleanup() {
     })
     nearbyDucking = null
 
-    if (volumeDuckState) {
-      isRestoringVolumeForQuit = true
-      await restoreSystemVolumeAfterPushToTalk().catch(() => null)
-      isRestoringVolumeForQuit = false
-    }
-    if (nearbyRemoteDuckState) {
-      await restoreSystemVolumeAfterNearbyDucking().catch(() => null)
-    }
+    clearNearbyRemoteRestoreTimer()
+    await volumeDucking?.releaseAll().catch(() => null)
   })().finally(() => {
     quitCleanupComplete = true
     quitCleanupPromise = null
