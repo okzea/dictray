@@ -282,6 +282,10 @@ export class SharedInferenceClient {
       return null
     }
     if (Date.now() - this.host.seenAt > this.hostStaleMs) {
+      if (!this.host.reportedQuiet) {
+        this.host.reportedQuiet = true
+        this.logger(`[dictray] Shared inference host ${this.host.deviceName || this.host.address} went quiet; using this device's model.`)
+      }
       return null
     }
     return this.host

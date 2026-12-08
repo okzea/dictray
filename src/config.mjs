@@ -212,6 +212,12 @@ export async function loadConfig(configPathArg) {
   const defaultConfigPath = path.join(projectRoot(), 'dictation-tray.config.json')
   const configPath = path.resolve(configPathArg || process.env.DICTATION_TRAY_CONFIG || defaultConfigPath)
   const rootDir = path.dirname(configPath)
+  // A path written in the config is relative to that file; a default one
+  // names a file shipped with the app, so it is relative to the app.
+  const appRoot = projectRoot()
+  const resolveConfigured = (value, fallback) => value
+    ? resolvePathLike(rootDir, value)
+    : resolvePathLike(appRoot, fallback)
   const raw = await readFile(configPath, 'utf8')
   const parsed = JSON.parse(raw)
   const parsedSpeech = parsed?.speech || {}
@@ -250,13 +256,13 @@ export async function loadConfig(configPathArg) {
       ffmpegBin: String(envFfmpegBin || parsedStt?.local?.ffmpegBin || parsedLegacyStt?.local?.ffmpegBin || DEFAULTS.stt.local.ffmpegBin),
       transcribeScript: bundledStt?.transcribeScript && preferBundledTranscribeScript(parsedLocalTranscribeScript, DEFAULTS.stt.local.transcribeScript)
         ? bundledStt.transcribeScript
-        : resolvePathLike(rootDir, parsedLocalTranscribeScript || DEFAULTS.stt.local.transcribeScript),
+        : resolveConfigured(parsedLocalTranscribeScript, DEFAULTS.stt.local.transcribeScript),
       workerScript: bundledStt?.workerScript && preferBundledTranscribeScript(parsedLocalWorkerScript, DEFAULTS.stt.local.workerScript)
         ? bundledStt.workerScript
-        : resolvePathLike(rootDir, parsedLocalWorkerScript || DEFAULTS.stt.local.workerScript),
+        : resolveConfigured(parsedLocalWorkerScript, DEFAULTS.stt.local.workerScript),
       daemonScript: bundledStt?.daemonScript && preferBundledTranscribeScript(parsedLocalDaemonScript, DEFAULTS.stt.local.daemonScript)
         ? bundledStt.daemonScript
-        : resolvePathLike(rootDir, parsedLocalDaemonScript || DEFAULTS.stt.local.daemonScript),
+        : resolveConfigured(parsedLocalDaemonScript, DEFAULTS.stt.local.daemonScript),
       model: String(parsedStt?.local?.model || parsedLegacyStt?.local?.model || bundledStt?.model || DEFAULTS.stt.local.model).trim() || DEFAULTS.stt.local.model,
       modelDir: bundledStt?.modelDir && preferBundledModelDir(parsedLocalModelDir)
         ? bundledStt.modelDir
@@ -335,7 +341,7 @@ export async function loadConfig(configPathArg) {
     },
     resolved: {
       hotkeyEnv: String(process.env.DICTATION_TRAY_HOTKEY || '').trim(),
-      helperRoot: resolvePathLike(rootDir, './scripts'),
+      helperRoot: resolvePathLike(appRoot, './scripts'),
       bundledStt
     }
   }

@@ -83,7 +83,7 @@ function existingTrayLockPath() {
     return path.join(configHome(), 'dictray', 'linux-headless.lock')
   }
   if (process.platform === 'darwin') {
-    return path.join(os.homedir(), 'Library', 'Application Support', 'DicTray', 'dictray.lock')
+    return path.join(String(process.env.DICTRAY_MACOS_HOME || '').trim() || path.join(os.homedir(), 'Library', 'Application Support', 'DicTray'), 'dictray.lock')
   }
   if (process.platform === 'win32') {
     const appData = String(process.env.APPDATA || '').trim() || path.join(os.homedir(), 'AppData', 'Roaming')

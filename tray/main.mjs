@@ -203,6 +203,11 @@ const ONBOARDING_SAMPLE_TEXT = "I'm ready to give up on typing with my keyboard 
 const HOTKEY_BRIDGE_RESTART_DELAY_MS = 150
 const HOTKEY_BRIDGE_RESTART_WINDOW_MS = 60000
 const HOTKEY_BRIDGE_MAX_RESTARTS = 20
+// The macOS hook exits with 2 when Accessibility is not granted. Restarting it
+// at once only floods the log and re-asks; check back slowly instead, so a
+// permission granted later in System Settings is still picked up.
+const HOTKEY_BRIDGE_PERMISSION_EXIT_CODE = 2
+const HOTKEY_BRIDGE_PERMISSION_RETRY_MS = 30000
 const VOICE_OVERLAY_WIDTH = 292
 const VOICE_OVERLAY_HEIGHT = 78
 const VOICE_OVERLAY_MARGIN = 18
@@ -7329,6 +7334,8 @@ function registerPromptShortcut() {
   return true
 }
 
+let hotkeyBridgeAwaitingPermission = false
+
 function scheduleHotkeyBridgeRestart() {
   const now = Date.now()
   hotkeyBridgeRestartAtMs = hotkeyBridgeRestartAtMs.filter((value) => (now - value) < HOTKEY_BRIDGE_RESTART_WINDOW_MS)
@@ -7444,6 +7451,28 @@ function startHotkeyBridge() {
     if (isQuitting) {
       return
     }
+    if (process.platform === 'darwin' && code === HOTKEY_BRIDGE_PERMISSION_EXIT_CODE) {
+      if (!hotkeyBridgeAwaitingPermission) {
+        hotkeyBridgeAwaitingPermission = true
+        console.warn('[dictray] Hold-to-talk needs Accessibility permission; checking again every 30 s.')
+        if (registerPressOnlyHotkey()) {
+          showNotification(APP_NAME, 'Hold-to-talk needs Accessibility permission. Using press-to-toggle until it is granted.')
+        } else {
+          showNotification(APP_NAME, 'The dictation shortcut needs Accessibility permission for DicTray in System Settings.')
+        }
+      }
+      if (hotkeyBridgeRestartTimer) {
+        clearTimeout(hotkeyBridgeRestartTimer)
+      }
+      hotkeyBridgeRestartTimer = setTimeout(() => {
+        hotkeyBridgeRestartTimer = null
+        if (!isQuitting) {
+          startHotkeyBridge()
+        }
+      }, HOTKEY_BRIDGE_PERMISSION_RETRY_MS)
+      return
+    }
+    hotkeyBridgeAwaitingPermission = false
     console.error(`[dictray] Hotkey bridge exited with code ${code ?? 0}.`)
     if (scheduleHotkeyBridgeRestart()) {
       return

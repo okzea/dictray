@@ -122,3 +122,22 @@ test('health answers quickly even while the host model is busy', async () => {
     await server.dispose()
   }
 })
+
+test('a host that went away fails fast so the dictation can fall back', async () => {
+  const { server, port } = await startServer()
+  await server.dispose()
+  const client = clientFor(port)
+  const started = Date.now()
+  await assert.rejects(client.transcribe(Buffer.alloc(10), 'audio/wav'))
+  assert.ok(Date.now() - started < 2000)
+})
+
+test('a host that stops announcing is reported once', () => {
+  const lines = []
+  const client = new SharedInferenceClient({ sharedSecret: SECRET, hostStaleMs: 1000, logger: (line) => lines.push(line) })
+  client.setHost({ address: '10.0.0.2', port: 47322, deviceName: 'pc' })
+  client.host.seenAt -= 2000
+  client.isAvailable()
+  client.isAvailable()
+  assert.equal(lines.filter((line) => line.includes('went quiet')).length, 1)
+})
