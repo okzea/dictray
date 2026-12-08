@@ -25,7 +25,7 @@ test('paired devices hear signed presence with the inference port; strangers do 
   try {
     host.sendPresence({ inferencePort: 47322 })
     await new Promise((resolve) => setTimeout(resolve, 300))
-    assert.equal(heard.length, 1)
+    assert.ok(heard.length >= 1)
     assert.equal(heard[0].inferencePort, 47322)
     assert.equal(heard[0].deviceName, 'pc')
     assert.ok(heard[0].address)
@@ -34,5 +34,41 @@ test('paired devices hear signed presence with the inference port; strangers do 
     await host.dispose()
     await peer.dispose()
     await other.dispose()
+  }
+})
+
+test('pairing completes on both sides even when the host accept is lost', async () => {
+  const results = {}
+  const make = (name) => new NearbyDuckingService({
+    config: { enabled: true, port: PORT, deviceName: name },
+    getDuckingLevel: () => 0.3,
+    onPairingComplete: async (result) => {
+      results[name] = result.sharedSecret
+    },
+    logger: () => {}
+  })
+  const host = make('pc')
+  const joiner = make('mac')
+  await host.start()
+  await joiner.start()
+  // Drop the host's first three accepts, as a lossy network would.
+  let dropped = 0
+  const sendRaw = host.sendRaw.bind(host)
+  host.sendRaw = (message) => {
+    if (message.type === 'pair-accept' && dropped < 3) {
+      dropped += 1
+      return
+    }
+    sendRaw(message)
+  }
+  try {
+    const { code } = host.beginPairingHost()
+    await joiner.joinPairingCode(code, { timeoutMs: 30000 })
+    assert.equal(dropped, 3)
+    assert.ok(results.pc)
+    assert.equal(results.mac, results.pc)
+  } finally {
+    await host.dispose()
+    await joiner.dispose()
   }
 })
