@@ -23,6 +23,10 @@ const MAX_META_BYTES = 64 * 1024
 // Health answers within this even when the model is busy or loading, so a
 // client deciding whether to use the host is never stuck behind a dictation.
 const HEALTH_ANSWER_MS = 1500
+// A linked client checks its host this often, so both sides can show whether
+// the link is up; the host counts a client as linked for a few missed beats.
+export const SHARED_INFERENCE_HEARTBEAT_MS = 15000
+export const SHARED_INFERENCE_PEER_ACTIVE_MS = 45000
 
 export function deriveSharedInferenceKey(sharedSecret) {
   const secret = String(sharedSecret || '').trim()
@@ -93,8 +97,11 @@ function readBody(request, limit) {
  * resolves to { transcript, language, usedVadFallback, timingsMs }.
  */
 export class SharedInferenceServer {
-  constructor({ sharedSecret, transcribe, health = async () => ({ ok: true }), port = SHARED_INFERENCE_DEFAULT_PORT, host = '0.0.0.0', deviceName = '', logger = () => {} } = {}) {
+  constructor({ sharedSecret, transcribe, health = async () => ({ ok: true }), port = SHARED_INFERENCE_DEFAULT_PORT, host = '0.0.0.0', deviceName = '', logger = () => {}, onPeersChanged = () => {} } = {}) {
     this.key = deriveSharedInferenceKey(sharedSecret)
+    this.onPeersChanged = onPeersChanged
+    // Paired clients by name, with when they last made an authenticated request.
+    this.peers = new Map()
     this.transcribe = transcribe
     this.health = health
     this.port = Number.isInteger(Number(port)) && Number(port) >= 0 ? Number(port) : SHARED_INFERENCE_DEFAULT_PORT
@@ -157,6 +164,27 @@ export class SharedInferenceServer {
     return true
   }
 
+  notePeer(deviceName, address) {
+    const name = String(deviceName || '').trim()
+    const key = name || String(address || '')
+    const previous = this.peers.get(key)
+    const now = Date.now()
+    this.peers.set(key, { deviceName: name, address: String(address || ''), seenAt: now })
+    if (!previous || now - previous.seenAt > SHARED_INFERENCE_PEER_ACTIVE_MS) {
+      try {
+        this.onPeersChanged()
+      } catch {
+        // A status refresh must never fail a request.
+      }
+    }
+  }
+
+  // Paired clients heard from recently, i.e. the devices linked right now.
+  activePeers(withinMs = SHARED_INFERENCE_PEER_ACTIVE_MS) {
+    const now = Date.now()
+    return [...this.peers.values()].filter((peer) => now - peer.seenAt <= withinMs)
+  }
+
   reply(response, statusCode, meta) {
     // Naming the request's nonce makes a recorded reply useless for any other request.
     const body = sealFrame(this.key, { ...meta, requestNonce: response.requestNonce || '' }, Buffer.alloc(0), 'response')
@@ -198,6 +226,7 @@ export class SharedInferenceServer {
       this.reply(response, 409, { ok: false, error: 'Stale or replayed request; check both clocks.' })
       return
     }
+    this.notePeer(meta.deviceName, request.socket?.remoteAddress)
 
     const abort = new AbortController()
     response.on('close', () => {
@@ -273,6 +302,48 @@ export class SharedInferenceClient {
     // The verified host in use, and one being checked before it may replace it.
     this.host = null
     this.candidate = null
+    this.heartbeatTimer = null
+    this.beating = false
+  }
+
+  // Checks the host every intervalMs: keeps the host's view of the link fresh,
+  // and drops a host that stopped answering before a dictation finds out.
+  startHeartbeat(intervalMs = SHARED_INFERENCE_HEARTBEAT_MS) {
+    this.stopHeartbeat()
+    this.heartbeatTimer = setInterval(() => {
+      void this.beat()
+    }, intervalMs)
+    this.heartbeatTimer.unref?.()
+  }
+
+  stopHeartbeat() {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer)
+      this.heartbeatTimer = null
+    }
+  }
+
+  async beat() {
+    const host = this.currentHost()
+    if (!host || this.beating) {
+      return
+    }
+    this.beating = true
+    try {
+      await this.requestOnce({ action: 'health' }, Buffer.alloc(0), { timeoutMs: 3000 }, host)
+    } catch (error) {
+      if (this.host === host) {
+        this.host = null
+        this.logger(`[dictray] Lost the link to ${host.deviceName || host.address}: ${error?.message || error}; using this device's model.`)
+      }
+    } finally {
+      this.beating = false
+    }
+  }
+
+  dispose() {
+    this.stopHeartbeat()
+    this.forgetHost()
   }
 
   // Returns the verification promise (resolves true once the host is usable).

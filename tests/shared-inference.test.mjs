@@ -195,3 +195,40 @@ test('the host refuses an oversized upload before reading it', async () => {
     await server.dispose()
   }
 })
+
+test('the host lists a linked client, and only one that is paired', async () => {
+  let changes = 0
+  const { server, port } = await startServer({ onPeersChanged: () => { changes += 1 } })
+  try {
+    assert.deepEqual(server.activePeers(), [])
+    const client = await clientFor(port)
+    assert.ok(client.currentHost())
+    assert.deepEqual(server.activePeers().map((peer) => peer.deviceName), ['mac'])
+    assert.equal(changes, 1)
+    await client.health()
+    assert.equal(changes, 1, 'a known peer does not trigger another refresh')
+    assert.deepEqual(server.activePeers(-1), [], 'a peer ages out')
+    await clientFor(port, 'other-secret').catch(() => null)
+    assert.equal(server.activePeers().length, 1)
+  } finally {
+    await server.dispose()
+  }
+})
+
+test('the heartbeat drops a host that stopped answering', async () => {
+  const { server, port } = await startServer()
+  const messages = []
+  const client = await clientFor(port, SECRET, { logger: (message) => messages.push(message) })
+  try {
+    assert.ok(client.currentHost())
+    await client.beat()
+    assert.ok(client.currentHost(), 'a healthy host stays')
+    await server.dispose()
+    await client.beat()
+    assert.equal(client.currentHost(), null)
+    assert.ok(messages.some((message) => message.includes('Lost the link to pc')))
+  } finally {
+    client.dispose()
+    await server.dispose().catch(() => null)
+  }
+})

@@ -322,6 +322,8 @@ let sharedInferenceClientEnabled = false
 let sharedInferenceServer = null
 let sharedInferenceClient = null
 let sharedInferencePresenceTimer = null
+let sharedInferenceStatusTimer = null
+let sharedInferenceLastStatus = ''
 let pressEnterAfterInsert = false
 let activePressEnterAfterInsert = false
 let shortcutMode = SHORTCUT_MODE_TOGGLE
@@ -666,6 +668,7 @@ function buildGnomePanelMenu() {
   return [
     { label: greetingMenuLabel, enabled: false },
     { label: dailyTimeSavedLabel, enabled: false },
+    ...sharedInferenceLinkMenuItems(),
     {
       label: isActiveDictationPhase(voiceState?.phase) ? 'Stop Dictation' : 'Start Dictation',
       command: {
@@ -969,6 +972,7 @@ function buildDetailedControlMenu(options = {}) {
   return [
     { label: greetingMenuLabel, enabled: false },
     { label: dailyTimeSavedLabel, enabled: false },
+    ...sharedInferenceLinkMenuItems(),
     {
       label: isActiveDictationPhase(voiceState?.phase) ? 'Stop Dictation' : 'Start Dictation',
       command: {
@@ -1017,6 +1021,7 @@ function buildDetailedControlMenu(options = {}) {
           }
         },
         { type: 'separator' },
+        ...sharedInferenceStatusLines().map((label) => ({ label, enabled: false })),
         {
           label: SHARE_SPEECH_MODEL_LABEL,
           type: 'checkbox',
@@ -1894,6 +1899,8 @@ function buildWindowsTrayPayload() {
   const payload = buildGnomePanelPayload()
   return {
     ...payload,
+    // The Windows tray host shows this as the icon's tooltip.
+    phaseLabel: trayPhaseWithLink(),
     platform: 'win32',
     menu: buildDetailedControlMenu()
   }
@@ -4730,6 +4737,7 @@ function buildNearbyDuckingMenuTemplate() {
       }
     },
     { type: 'separator' },
+    ...sharedInferenceStatusLines().map((label) => ({ label, enabled: false })),
     {
       label: SHARE_SPEECH_MODEL_LABEL,
       type: 'checkbox',
@@ -4996,6 +5004,7 @@ function rebuildMenu() {
   const menu = Menu.buildFromTemplate([
     { label: greetingMenuLabel, enabled: false },
     { label: dailyTimeSavedLabel, enabled: false },
+    ...sharedInferenceLinkMenuItems(),
     {
       label: 'History',
       submenu: historyMenu
@@ -5135,7 +5144,7 @@ function rebuildMenu() {
 
   tray.setImage(currentTrayIcon())
   tray.setContextMenu(menu)
-  tray.setToolTip(`${APP_NAME} - ${phaseLabel().replace('State: ', '')}`)
+  tray.setToolTip(`${APP_NAME} - ${trayPhaseWithLink()}`)
   void syncGnomePanelState()
   void syncMacosMenuState()
   void syncMacosOnboardingState()
@@ -7867,6 +7876,76 @@ function useSharedSpeechModelLabel() {
     : "Use Paired Device's Speech Model"
 }
 
+function sharedInferenceActivePeers() {
+  return sharedInferenceServer?.activePeers?.() || []
+}
+
+function peerNames(peers) {
+  return peers.map((peer) => peer.deviceName || peer.address).join(', ')
+}
+
+// One short line when a link is up, for the top of the menu and the tooltip.
+function sharedInferenceLinkText() {
+  const host = sharedInferenceClient?.currentHost?.()
+  if (host) {
+    return `Speech on ${host.deviceName || host.address}`
+  }
+  const peers = sharedInferenceActivePeers()
+  if (peers.length) {
+    return `Speech for ${peerNames(peers)}`
+  }
+  return ''
+}
+
+function sharedInferenceLinkMenuItems() {
+  const text = sharedInferenceLinkText()
+  return text ? [{ label: `Linked: ${text}`, enabled: false }] : []
+}
+
+function trayPhaseWithLink() {
+  const phase = phaseLabel().replace('State: ', '')
+  const text = sharedInferenceLinkText()
+  return text ? `${phase} · ${text}` : phase
+}
+
+// Where each enabled side of shared inference stands, for the submenu.
+function sharedInferenceStatusLines() {
+  const lines = []
+  const ready = sharedInferencePairingReady()
+  if (sharedInferenceHostEnabled) {
+    const peers = sharedInferenceActivePeers()
+    if (!ready) {
+      lines.push('Sharing: pair a device first')
+    } else if (!sharedInferenceServer) {
+      lines.push('Sharing: not running')
+    } else if (peers.length) {
+      lines.push(`Sharing: linked to ${peerNames(peers)}`)
+    } else {
+      lines.push('Sharing: waiting for a paired device')
+    }
+  }
+  if (sharedInferenceClientEnabled) {
+    const host = sharedInferenceClient?.currentHost?.()
+    if (!ready) {
+      lines.push('Using: pair a device first')
+    } else if (host) {
+      lines.push(`Using: linked to ${host.deviceName || host.address}`)
+    } else {
+      lines.push("Using: no host found, this device's model")
+    }
+  }
+  return lines
+}
+
+// Peers age out and hosts go quiet without an event; rebuild when it shows.
+function refreshSharedInferenceStatus() {
+  const status = [sharedInferenceLinkText(), ...sharedInferenceStatusLines()].join('|')
+  if (status !== sharedInferenceLastStatus) {
+    sharedInferenceLastStatus = status
+    rebuildMenu()
+  }
+}
+
 function sharedInferencePairingReady() {
   return Boolean(nearbyDucking && nearbyDuckingEnabled && effectiveNearbyDuckingConfig().sharedSecret)
 }
@@ -7876,8 +7955,13 @@ async function stopSharedInference() {
     clearInterval(sharedInferencePresenceTimer)
     sharedInferencePresenceTimer = null
   }
+  if (sharedInferenceStatusTimer) {
+    clearInterval(sharedInferenceStatusTimer)
+    sharedInferenceStatusTimer = null
+  }
   const server = sharedInferenceServer
   sharedInferenceServer = null
+  sharedInferenceClient?.dispose?.()
   sharedInferenceClient = null
   if (server) {
     // Tell peers right away so they fall back to their own model.
@@ -7915,7 +7999,8 @@ async function restartSharedInferenceNow() {
       port: Number(process.env.DICTRAY_SHARED_INFERENCE_PORT) || SHARED_INFERENCE_DEFAULT_PORT,
       transcribe: (audio, contentType, options) => speech.transcribeAudioBuffer(audio, contentType, options),
       health: () => speech.checkSttHealth(),
-      logger: (message) => console.log(message)
+      logger: (message) => console.log(message),
+      onPeersChanged: () => refreshSharedInferenceStatus()
     })
     try {
       const port = await server.start()
@@ -7937,10 +8022,17 @@ async function restartSharedInferenceNow() {
       hostStaleMs: SHARED_INFERENCE_PRESENCE_INTERVAL_MS * 4,
       logger: (message) => {
         console.log(message)
-        rebuildMenu()
+        refreshSharedInferenceStatus()
       }
     })
+    sharedInferenceClient.startHeartbeat()
   }
+
+  if (sharedInferenceHostEnabled || sharedInferenceClientEnabled) {
+    sharedInferenceStatusTimer = setInterval(refreshSharedInferenceStatus, SHARED_INFERENCE_PRESENCE_INTERVAL_MS)
+    sharedInferenceStatusTimer.unref?.()
+  }
+  refreshSharedInferenceStatus()
 }
 
 async function handleNearbyPresence(event = {}) {
