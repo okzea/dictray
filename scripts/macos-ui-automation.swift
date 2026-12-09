@@ -196,7 +196,7 @@ if command == "focused" {
   exit(0)
 }
 
-if !accessibilityTrusted(prompt: true) {
+if !accessibilityTrusted() {
   printError("Accessibility permission is required for macOS paste automation.", code: 2)
 }
 

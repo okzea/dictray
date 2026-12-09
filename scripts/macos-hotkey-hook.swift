@@ -581,7 +581,7 @@ func handleUiAutomationCommand(_ command: String) {
     return
   }
 
-  if !accessibilityTrusted(prompt: true) {
+  if !accessibilityTrusted() {
     printError("Accessibility permission is required for macOS paste automation.", code: 2)
   }
 
@@ -604,7 +604,133 @@ func handleUiAutomationCommand(_ command: String) {
   exit(0)
 }
 
+// One explained step instead of system prompts on every start: a small window
+// with one button that asks macOS once (which also lists DicTray, switched
+// off, in System Settings) and opens the right pane. It watches for the grant
+// and exits 0 the moment it lands; "Later" exits 3.
+final class AccessibilityOnboarding: NSObject, NSWindowDelegate {
+  let window: NSWindow
+  let message = NSTextField(wrappingLabelWithString: "")
+  let allowButton = NSButton(title: "Allow Accessibility", target: nil, action: nil)
+  let laterButton = NSButton(title: "Later", target: nil, action: nil)
+  var timer: Timer?
+  var asked = false
+
+  override init() {
+    window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 420, height: 170),
+      styleMask: [.titled, .closable],
+      backing: .buffered,
+      defer: false
+    )
+    super.init()
+    window.title = "DicTray"
+    window.delegate = self
+    window.isReleasedWhenClosed = false
+
+    let title = NSTextField(labelWithString: "Allow DicTray to use Accessibility")
+    title.font = NSFont.boldSystemFont(ofSize: 14)
+    message.stringValue = "DicTray needs Accessibility for the dictation shortcut and to paste text where you type. Click the button, then switch DicTray on in the list that opens."
+    message.preferredMaxLayoutWidth = 380
+    allowButton.target = self
+    allowButton.action = #selector(allow)
+    allowButton.keyEquivalent = "\r"
+    allowButton.bezelStyle = .rounded
+    laterButton.target = self
+    laterButton.action = #selector(later)
+    laterButton.bezelStyle = .rounded
+
+    let buttons = NSStackView(views: [laterButton, allowButton])
+    buttons.orientation = .horizontal
+    buttons.spacing = 8
+    let stack = NSStackView(views: [title, message, buttons])
+    stack.orientation = .vertical
+    stack.alignment = .leading
+    stack.spacing = 12
+    stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
+    stack.translatesAutoresizingMaskIntoConstraints = false
+    window.contentView = NSView()
+    window.contentView?.addSubview(stack)
+    if let content = window.contentView {
+      NSLayoutConstraint.activate([
+        stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+        stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+        stack.topAnchor.constraint(equalTo: content.topAnchor),
+        stack.bottomAnchor.constraint(equalTo: content.bottomAnchor)
+      ])
+    }
+  }
+
+  func show() {
+    if AXIsProcessTrusted() {
+      exit(0)
+    }
+    window.center()
+    window.makeKeyAndOrderFront(nil)
+    NSApp.activate(ignoringOtherApps: true)
+    timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+      self?.check()
+    }
+  }
+
+  func check() {
+    guard AXIsProcessTrusted() else {
+      return
+    }
+    timer?.invalidate()
+    message.stringValue = "Done. The dictation shortcut works now."
+    allowButton.isEnabled = false
+    laterButton.isHidden = true
+    window.makeKeyAndOrderFront(nil)
+    NSApp.activate(ignoringOtherApps: true)
+    print("{\"ok\":true,\"trusted\":true}")
+    fflush(stdout)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+      exit(0)
+    }
+  }
+
+  @objc func allow() {
+    if !asked {
+      asked = true
+      let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+      _ = AXIsProcessTrustedWithOptions(options)
+    }
+    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+      NSWorkspace.shared.open(url)
+    }
+    message.stringValue = "Switch DicTray on in System Settings > Privacy & Security > Accessibility. This window notices as soon as you do."
+    allowButton.title = "Open System Settings Again"
+  }
+
+  @objc func later() {
+    exit(3)
+  }
+
+  func windowWillClose(_ notification: Notification) {
+    exit(3)
+  }
+}
+
+func runAccessibilityCommand(_ command: String) {
+  if command == "ax-status" {
+    print("{\"ok\":true,\"trusted\":\(AXIsProcessTrusted() ? "true" : "false")}")
+    exit(0)
+  }
+  if command == "ax-onboard" {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let onboarding = AccessibilityOnboarding()
+    onboarding.show()
+    withExtendedLifetime(onboarding) {
+      app.run()
+    }
+    exit(0)
+  }
+}
+
 let firstArgument = CommandLine.arguments.count > 1 ? compact(CommandLine.arguments[1]) : ""
+runAccessibilityCommand(CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "")
 handleUiAutomationCommand(firstArgument)
 
 let mainHotkey: HotkeyDefinition
@@ -626,7 +752,7 @@ do {
   exit(1)
 }
 
-if !accessibilityTrusted(prompt: true) {
+if !accessibilityTrusted() {
   fputs("Accessibility permission is required for global push-to-talk on macOS.\n", stderr)
   exit(2)
 }

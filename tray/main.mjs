@@ -669,6 +669,7 @@ function buildGnomePanelMenu() {
     { label: greetingMenuLabel, enabled: false },
     { label: dailyTimeSavedLabel, enabled: false },
     ...sharedInferenceLinkMenuItems(),
+    ...accessibilityMenuItems(({ label, action }) => ({ label, command: { action } })),
     {
       label: isActiveDictationPhase(voiceState?.phase) ? 'Stop Dictation' : 'Start Dictation',
       command: {
@@ -973,6 +974,7 @@ function buildDetailedControlMenu(options = {}) {
     { label: greetingMenuLabel, enabled: false },
     { label: dailyTimeSavedLabel, enabled: false },
     ...sharedInferenceLinkMenuItems(),
+    ...accessibilityMenuItems(({ label, action }) => ({ label, command: { action } })),
     {
       label: isActiveDictationPhase(voiceState?.phase) ? 'Stop Dictation' : 'Start Dictation',
       command: {
@@ -1528,6 +1530,9 @@ async function handleExternalMenuCommand(command = {}) {
       break
     case 'start_nearby_pairing':
       void startNearbyDuckingPairingHost()
+      break
+    case 'request_accessibility':
+      openAccessibilityOnboarding()
       break
     case 'connect_nearby_pairing':
       void connectNearbyDuckingPairing()
@@ -5005,6 +5010,7 @@ function rebuildMenu() {
     { label: greetingMenuLabel, enabled: false },
     { label: dailyTimeSavedLabel, enabled: false },
     ...sharedInferenceLinkMenuItems(),
+    ...accessibilityMenuItems(({ label, action }) => ({ label, command: { action } })),
     {
       label: 'History',
       submenu: historyMenu
@@ -7393,6 +7399,8 @@ function registerPromptShortcut() {
 }
 
 let hotkeyBridgeAwaitingPermission = false
+let accessibilityOnboarding = null
+let accessibilityOnboardingDeclined = false
 
 function scheduleHotkeyBridgeRestart() {
   const now = Date.now()
@@ -7415,6 +7423,50 @@ function scheduleHotkeyBridgeRestart() {
     startHotkeyBridge()
   }, HOTKEY_BRIDGE_RESTART_DELAY_MS)
   return true
+}
+
+// The one explained Accessibility step (macOS): a small window whose button
+// asks macOS once and opens the right System Settings pane. It exits as soon
+// as the grant lands, and the hotkey starts right away, with no relaunch.
+function openAccessibilityOnboarding() {
+  if (process.platform !== 'darwin' || accessibilityOnboarding || !HOTKEY_BRIDGE) {
+    return
+  }
+  const child = spawn(HOTKEY_BRIDGE, ['ax-onboard'], { stdio: ['ignore', 'pipe', 'pipe'] })
+  accessibilityOnboarding = child
+  child.stderr?.on('data', (chunk) => console.error(`[dictray] Accessibility step: ${String(chunk).trim()}`))
+  child.on('error', (error) => {
+    console.error('[dictray] Could not open the Accessibility step:', error?.message || error)
+  })
+  child.on('exit', (code) => {
+    accessibilityOnboarding = null
+    if (isQuitting) {
+      return
+    }
+    if (code === 0) {
+      console.log('[dictray] Accessibility granted; starting the dictation shortcut.')
+      accessibilityOnboardingDeclined = false
+      hotkeyBridgeAwaitingPermission = false
+      if (hotkeyBridgeRestartTimer) {
+        clearTimeout(hotkeyBridgeRestartTimer)
+        hotkeyBridgeRestartTimer = null
+      }
+      globalShortcut.unregister?.(trayHotkey)
+      startHotkeyBridge()
+      rebuildMenu()
+    } else {
+      // "Later": the menu keeps an entry to reopen it; no more popups.
+      accessibilityOnboardingDeclined = true
+      rebuildMenu()
+    }
+  })
+}
+
+function accessibilityMenuItems(toItem) {
+  if (process.platform !== 'darwin' || !hotkeyBridgeAwaitingPermission) {
+    return []
+  }
+  return [toItem({ label: 'Allow Accessibility…', action: 'request_accessibility' })]
 }
 
 function startHotkeyBridge() {
@@ -7515,14 +7567,13 @@ function startHotkeyBridge() {
       return
     }
     if (process.platform === 'darwin' && code === HOTKEY_BRIDGE_PERMISSION_EXIT_CODE) {
-      const fallbackRegistered = registerPressOnlyHotkey()
+      registerPressOnlyHotkey()
       if (!hotkeyBridgeAwaitingPermission) {
         hotkeyBridgeAwaitingPermission = true
         console.warn('[dictray] Hold-to-talk needs Accessibility permission; checking again every 30 s.')
-        if (fallbackRegistered) {
-          showNotification(APP_NAME, 'Hold-to-talk needs Accessibility permission. Using press-to-toggle until it is granted.')
-        } else {
-          showNotification(APP_NAME, 'The dictation shortcut needs Accessibility permission for DicTray in System Settings.')
+        rebuildMenu()
+        if (!accessibilityOnboardingDeclined) {
+          openAccessibilityOnboarding()
         }
       }
       if (hotkeyBridgeRestartTimer) {
@@ -8336,6 +8387,7 @@ async function performQuitCleanup() {
     await speech?.dispose?.().catch((error) => {
       console.error('[dictray] Failed to dispose speech runtime during quit:', error?.message || error)
     })
+    accessibilityOnboarding?.kill()
     await stopSharedInference().catch(() => null)
     await nearbyDucking?.dispose?.().catch((error) => {
       console.error('[dictray] Failed to dispose nearby ducking during quit:', error?.message || error)

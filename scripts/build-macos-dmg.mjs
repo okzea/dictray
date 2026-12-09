@@ -690,8 +690,17 @@ async function writeLauncher(appPath, version) {
   const macosDir = path.join(contentsDir, 'MacOS')
   await mkdir(macosDir, { recursive: true })
   await writeFile(path.join(contentsDir, 'Info.plist'), plist(version), 'utf8')
-  await writeFile(path.join(macosDir, 'dictray'), launcherScript(), 'utf8')
-  await chmod(path.join(macosDir, 'dictray'), 0o755)
+  const launcherPath = path.join(macosDir, 'dictray')
+  if (hasCommand('swiftc')) {
+    // A native parent keeps DicTray.app the responsible process, so privacy
+    // prompts and System Settings show "DicTray" instead of "node".
+    log('Compiling the native launcher.')
+    await run('swiftc', [path.join(rootDir, 'scripts', 'macos-launcher.swift'), '-O', '-o', launcherPath])
+  } else {
+    log('swiftc not found: using the shell launcher; permissions will be listed under "node".')
+    await writeFile(launcherPath, launcherScript(), 'utf8')
+  }
+  await chmod(launcherPath, 0o755)
 }
 
 async function stageAppBundle(outputDir, version, args) {
