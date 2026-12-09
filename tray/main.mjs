@@ -5875,8 +5875,62 @@ async function promptNearbyPairingCode() {
     }
   }
 
+  if (process.platform === 'win32') {
+    return runTextPrompt('powershell.exe', [
+      '-NoProfile',
+      '-NonInteractive',
+      '-STA',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-Command',
+      WINDOWS_PAIRING_PROMPT_SCRIPT
+    ])
+  }
+
   throw new Error('No pairing prompt is available. Install zenity/kdialog or use the tray on a desktop session.')
 }
+
+// A small topmost WinForms dialog: prints the code and exits 0 on Connect,
+// exits 1 on Cancel or close (read as "no code" by runTextPrompt).
+const WINDOWS_PAIRING_PROMPT_SCRIPT = `
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
+$form = New-Object System.Windows.Forms.Form
+$form.Text = 'DicTray Nearby Ducking'
+$form.FormBorderStyle = 'FixedDialog'
+$form.StartPosition = 'CenterScreen'
+$form.MinimizeBox = $false
+$form.MaximizeBox = $false
+$form.TopMost = $true
+$form.AutoScaleMode = 'Dpi'
+$form.ClientSize = New-Object System.Drawing.Size(360, 130)
+$label = New-Object System.Windows.Forms.Label
+$label.Text = 'Enter the pairing code shown on the other DicTray device.'
+$label.SetBounds(14, 14, 332, 20)
+$box = New-Object System.Windows.Forms.TextBox
+$box.SetBounds(14, 42, 332, 24)
+$box.CharacterCasing = 'Upper'
+$box.MaxLength = 32
+$box.Font = New-Object System.Drawing.Font('Segoe UI', 11)
+$ok = New-Object System.Windows.Forms.Button
+$ok.Text = 'Connect'
+$ok.DialogResult = 'OK'
+$ok.SetBounds(190, 88, 75, 28)
+$cancel = New-Object System.Windows.Forms.Button
+$cancel.Text = 'Cancel'
+$cancel.DialogResult = 'Cancel'
+$cancel.SetBounds(271, 88, 75, 28)
+$form.Controls.AddRange(@($label, $box, $ok, $cancel))
+$form.AcceptButton = $ok
+$form.CancelButton = $cancel
+$form.Add_Shown({ $form.Activate(); $box.Focus() })
+if ($form.ShowDialog() -eq 'OK' -and $box.Text.Trim()) {
+  [Console]::Out.Write($box.Text.Trim())
+  exit 0
+}
+exit 1
+`
 
 async function updatePressEnterAfterInsert(value) {
   pressEnterAfterInsert = Boolean(value)
