@@ -133,7 +133,7 @@ codesign -d -r- dist/DicTray-macos-arm64/DicTray.app/Contents/Resources/runtime/
 
 The designated requirement must read like `identifier "com.okzea.dictray.accessibility-helper" and certificate root = H"..."`, never `cdhash H"..."`.
 
-**Developer ID (later):** okzea has a D-U-N-S number, so it can join the Apple Developer Program as an organisation and create a `Developer ID Application` certificate in Xcode > Settings > Accounts. Swap it in with `DICTRAY_MACOS_SIGN_IDENTITY="Developer ID Application: Okzea Co. Ltd. (TEAMID)"`. Switching certificates changes the designated requirement, so users re-grant Accessibility once. Distributing the DMG to other Macs also needs hardened runtime, a secure timestamp and notarization, which this builder does not do yet.
+**Developer ID (later):** with an Apple Developer Program membership, create a `Developer ID Application` certificate in Xcode > Settings > Accounts and swap it in with `DICTRAY_MACOS_SIGN_IDENTITY="Developer ID Application: <Company> (<TEAMID>)"`. Keep the identity, team ID and Apple credentials in your environment or keychain, never in the repo. Switching certificates changes the designated requirement, so users re-grant Accessibility once. With a Developer ID identity the builder also signs every bundled binary with the hardened runtime and a secure timestamp (entitlements in `scripts/macos-dictray.entitlements`). To notarize, store credentials once in your keychain with `xcrun notarytool store-credentials <profile>`, then build the DMG with `DICTRAY_MACOS_NOTARY_PROFILE=<profile>`: the builder submits it, waits, staples and validates.
 
 Regenerate the app icon assets from the SVG source:
 

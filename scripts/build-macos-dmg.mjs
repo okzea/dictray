@@ -1,4 +1,4 @@
-import { access, chmod, cp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { access, chmod, cp, mkdir, open as openFile, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
@@ -17,6 +17,13 @@ const packageName = `${appName}-macos-${archName}`
 // Unset means ad-hoc ('-'), which macOS treats as a new app on every build.
 const signingIdentity = String(process.env.DICTRAY_MACOS_SIGN_IDENTITY || '').trim() || '-'
 const isAdHocSigning = signingIdentity === '-'
+// Developer ID builds get the hardened runtime and a secure timestamp, which
+// notarization requires. Credentials never live in this repo: the identity
+// comes from the keychain, notarization from a notarytool keychain profile.
+const isDeveloperIdSigning = /^Developer ID Application:/.test(signingIdentity)
+  || process.env.DICTRAY_MACOS_HARDENED_RUNTIME === '1'
+const notaryProfile = String(process.env.DICTRAY_MACOS_NOTARY_PROFILE || '').trim()
+const entitlementsPath = path.join(rootDir, 'scripts', 'macos-dictray.entitlements')
 
 const appCoreEntries = [
   { source: path.join(rootDir, 'src'), destination: 'src' },
@@ -133,7 +140,11 @@ function printHelp() {
     '',
     'Code signing:',
     '  DICTRAY_MACOS_SIGN_IDENTITY  codesign identity (certificate name or SHA-1).',
-    '                               Unset = ad-hoc, which loses the Accessibility grant on every rebuild.'
+    '                               Unset = ad-hoc, which loses the Accessibility grant on every rebuild.',
+    '                               A "Developer ID Application: ..." identity also turns on the hardened',
+    '                               runtime and a secure timestamp, and signs every bundled binary.',
+    '  DICTRAY_MACOS_NOTARY_PROFILE notarytool keychain profile (xcrun notarytool store-credentials).',
+    '                               Set with a Developer ID identity to notarize and staple the DMG.'
   ].join('\n'))
 }
 
@@ -370,9 +381,14 @@ function signingLabel() {
   return isAdHocSigning ? 'ad-hoc' : `identity "${signingIdentity}"`
 }
 
-function codesignArgs(targetPath, { identifier } = {}) {
+function codesignArgs(targetPath, { identifier, entitlements = false } = {}) {
   const args = ['--force', '--sign', signingIdentity]
-  if (!isAdHocSigning) {
+  if (isDeveloperIdSigning) {
+    args.push('--options', 'runtime', '--timestamp')
+    if (entitlements) {
+      args.push('--entitlements', entitlementsPath)
+    }
+  } else if (!isAdHocSigning) {
     // No secure timestamp: a self-signed identity cannot get one, and it is
     // only needed for notarization (Developer ID builds).
     args.push('--timestamp=none')
@@ -389,6 +405,65 @@ async function signBinary(binaryPath, options = {}) {
     throw new Error('codesign is required to re-sign bundled macOS binaries after load-path rewrites.')
   }
   await run('codesign', codesignArgs(binaryPath, options), { stdio: isAdHocSigning ? 'ignore' : 'inherit' })
+}
+
+const MACHO_MAGICS = new Set(['feedface', 'feedfacf', 'cefaedfe', 'cffaedfe', 'cafebabe', 'bebafeca'])
+
+async function isMachO(filePath) {
+  const handle = await openFile(filePath, 'r').catch(() => null)
+  if (!handle) {
+    return false
+  }
+  try {
+    const buffer = Buffer.alloc(4)
+    const { bytesRead } = await handle.read(buffer, 0, 4, 0)
+    return bytesRead === 4 && MACHO_MAGICS.has(buffer.toString('hex'))
+  } finally {
+    await handle.close()
+  }
+}
+
+async function listMachOFiles(directory) {
+  const found = []
+  const entries = await readdir(directory, { withFileTypes: true }).catch(() => [])
+  for (const entry of entries) {
+    const fullPath = path.join(directory, entry.name)
+    if (entry.isSymbolicLink()) {
+      continue
+    }
+    if (entry.isDirectory()) {
+      found.push(...await listMachOFiles(fullPath))
+    } else if (entry.isFile() && await isMachO(fullPath)) {
+      found.push(fullPath)
+    }
+  }
+  return found
+}
+
+// Notarization rejects any Mach-O in the bundle that lacks a Developer ID
+// signature with the hardened runtime: Python, its extension modules, the
+// speech model libraries, ffmpeg and its dylibs.
+async function signNestedBinaries(appPath) {
+  const runtimeDir = path.join(appPath, 'Contents', 'Resources', 'runtime')
+  const binaries = await listMachOFiles(runtimeDir)
+  log(`Signing ${binaries.length} bundled binaries for the hardened runtime.`)
+  for (const binaryPath of binaries) {
+    await signBinary(binaryPath, { entitlements: true })
+  }
+}
+
+async function notarizeAndStaple(dmgPath) {
+  if (!notaryProfile) {
+    log('DICTRAY_MACOS_NOTARY_PROFILE is unset: the DMG is signed but not notarized.')
+    return
+  }
+  if (!isDeveloperIdSigning) {
+    throw new Error('Notarization needs a "Developer ID Application" signing identity.')
+  }
+  log('Submitting the DMG for notarization (this can take a few minutes).')
+  await run('xcrun', ['notarytool', 'submit', dmgPath, '--keychain-profile', notaryProfile, '--wait'])
+  await run('xcrun', ['stapler', 'staple', dmgPath])
+  await run('xcrun', ['stapler', 'validate', dmgPath])
 }
 
 async function assertSigningIdentity() {
@@ -672,12 +747,16 @@ async function maybeCodesign(appPath) {
     { path: path.join(scriptsDir, 'macos-ui-automation'), identifier: `${bundleIdentifier}.ui-automation` }
   ]
 
+  if (isDeveloperIdSigning) {
+    await signNestedBinaries(appPath)
+  }
+
   log(`Signing app executables (${signingLabel()}).`)
   for (const entry of executableCandidates) {
     if (!await pathExists(entry.path)) {
       continue
     }
-    await signBinary(entry.path, { identifier: entry.identifier }).catch((error) => {
+    await signBinary(entry.path, { identifier: entry.identifier, entitlements: true }).catch((error) => {
       // A stable identity is the whole point: fail rather than ship a build
       // that would silently lose the Accessibility grant.
       if (!isAdHocSigning) {
@@ -690,7 +769,7 @@ async function maybeCodesign(appPath) {
   // The bundle last: its signature seals everything signed above, and covers
   // the Contents/MacOS/dictray launcher as the main executable.
   log(`Signing ${appName}.app (${signingLabel()}).`)
-  await signBinary(appPath, { identifier: bundleIdentifier }).catch((error) => {
+  await signBinary(appPath, { identifier: bundleIdentifier, entitlements: true }).catch((error) => {
     if (!isAdHocSigning) {
       throw error
     }
@@ -776,6 +855,12 @@ async function main() {
 
   if (!args.dirOnly || args.dmg) {
     const dmgPath = await createDmg(outputDir, version)
+    if (!isAdHocSigning) {
+      await signBinary(dmgPath)
+    }
+    if (isDeveloperIdSigning) {
+      await notarizeAndStaple(dmgPath)
+    }
     log(`DMG ready at ${dmgPath}.`)
   }
 

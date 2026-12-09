@@ -125,8 +125,8 @@ check('rejects malformed requests with a reason', () => {
 
 check('resolves the pipe name from the user, or the env override', () => {
   assert.equal(
-    resolveControlPipePath({ platform: 'win32', env: { USERNAME: 'Sebastien' } }),
-    '\\\\.\\pipe\\dictray-control-sebastien'
+    resolveControlPipePath({ platform: 'win32', env: { USERNAME: 'Alice' } }),
+    '\\\\.\\pipe\\dictray-control-alice'
   )
   assert.equal(
     resolveControlPipePath({ platform: 'win32', env: { USERNAME: 'x', [CONTROL_PIPE_ENV]: '\\\\.\\pipe\\dev' } }),
