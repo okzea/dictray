@@ -24,6 +24,11 @@ const isDeveloperIdSigning = /^Developer ID Application:/.test(signingIdentity)
   || process.env.DICTRAY_MACOS_HARDENED_RUNTIME === '1'
 const notaryProfile = String(process.env.DICTRAY_MACOS_NOTARY_PROFILE || '').trim()
 const entitlementsPath = path.join(rootDir, 'scripts', 'macos-dictray.entitlements')
+// LSMinimumSystemVersion, and the deployment target every Swift binary is
+// built for: swiftc otherwise targets the toolchain's own macOS, and
+// LaunchServices refuses a main executable newer than the running system.
+const macosMinimumVersion = '13.0'
+const swiftTarget = `${archName === 'arm64' ? 'arm64' : 'x86_64'}-apple-macos${macosMinimumVersion}`
 
 const appCoreEntries = [
   { source: path.join(rootDir, 'src'), destination: 'src' },
@@ -176,8 +181,10 @@ function plist(version) {
   <string>${version}</string>
   <key>CFBundleVersion</key>
   <string>${version}</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>LSMinimumSystemVersion</key>
-  <string>13.0</string>
+  <string>${macosMinimumVersion}</string>
   <key>LSUIElement</key>
   <true/>
   <key>NSAppleEventsUsageDescription</key>
@@ -452,6 +459,59 @@ async function signNestedBinaries(appPath) {
   }
 }
 
+function versionParts(value) {
+  return String(value || '').split('.').map((part) => Number(part) || 0)
+}
+
+function versionAbove(left, right) {
+  const a = versionParts(left)
+  const b = versionParts(right)
+  for (let index = 0; index < Math.max(a.length, b.length); index += 1) {
+    if ((a[index] || 0) !== (b[index] || 0)) {
+      return (a[index] || 0) > (b[index] || 0)
+    }
+  }
+  return false
+}
+
+// Fails the build when any bundled binary needs a newer macOS than the app
+// declares: such an app installs fine and then refuses to open.
+async function assertDeploymentTargets(appPath) {
+  if (!hasCommand('vtool')) {
+    log('vtool not found: skipping the deployment target check.')
+    return
+  }
+  // Our own binaries must match; vendored ones (ffmpeg, Python wheels) come
+  // as built upstream, so they only warn.
+  const ownBinaries = new Set([
+    path.join(appPath, 'Contents', 'MacOS', 'dictray'),
+    ...['DicTray', 'macos-hotkey-hook', 'macos-menu-bar', 'macos-onboarding', 'macos-voice-overlay', 'macos-ui-automation']
+      .map((name) => path.join(appPath, 'Contents', 'Resources', 'runtime', 'app-core', 'scripts', name))
+  ])
+  const offenders = []
+  const vendored = []
+  for (const binaryPath of await listMachOFiles(path.join(appPath, 'Contents'))) {
+    const { stdout } = await runCapture('vtool', ['-show-build', binaryPath]).catch(() => ({ stdout: '' }))
+    for (const match of String(stdout).matchAll(/minos\s+([\d.]+)/g)) {
+      if (versionAbove(match[1], macosMinimumVersion)) {
+        const entry = `${path.relative(appPath, binaryPath)} (minos ${match[1]})`
+        if (ownBinaries.has(binaryPath)) {
+          offenders.push(entry)
+        } else {
+          vendored.push(entry)
+        }
+      }
+    }
+  }
+  if (vendored.length) {
+    log(`Vendored binaries need a newer macOS than ${macosMinimumVersion}: ${vendored.slice(0, 5).join(', ')}${vendored.length > 5 ? ` and ${vendored.length - 5} more` : ''}.`)
+  }
+  if (offenders.length) {
+    throw new Error(`These binaries need a newer macOS than ${macosMinimumVersion}: ${offenders.join(', ')}`)
+  }
+  log(`Deployment targets checked: nothing above macOS ${macosMinimumVersion}.`)
+}
+
 async function notarizeAndStaple(dmgPath) {
   if (!notaryProfile) {
     log('DICTRAY_MACOS_NOTARY_PROFILE is unset: the DMG is signed but not notarized.')
@@ -645,7 +705,7 @@ async function compileSwiftHelpers(appCoreDir, version) {
 
   for (const helper of helpers) {
     log(`Compiling ${path.basename(helper.output)}.`)
-    const args = [helper.source, '-O', '-o', helper.output]
+    const args = [helper.source, '-O', '-target', swiftTarget, '-o', helper.output]
     if (helper.plist) {
       const plistPath = path.join(helperPlistDir, `${path.basename(helper.output)}.plist`)
       await writeFile(plistPath, helperPlist({
@@ -685,13 +745,45 @@ async function stageSttRuntime(runtimeDir, { skipStt = false } = {}) {
   })
 }
 
+// AppIcon.icns from assets/app-icon.png, so Finder, the Dock and the
+// privacy lists in System Settings show DicTray's icon, not a generic one.
+async function writeAppIcon(appPath) {
+  if (!hasCommand('sips') || !hasCommand('iconutil')) {
+    log('sips or iconutil not found: the app will have no icon.')
+    return
+  }
+  const source = path.join(rootDir, 'assets', 'app-icon.png')
+  const iconset = path.join(buildRoot, 'AppIcon.iconset')
+  await rm(iconset, { recursive: true, force: true })
+  await mkdir(iconset, { recursive: true })
+  for (const size of [16, 32, 128, 256, 512]) {
+    for (const scale of [1, 2]) {
+      const pixels = String(size * scale)
+      const name = scale === 1 ? `icon_${size}x${size}.png` : `icon_${size}x${size}@2x.png`
+      await run('sips', ['-z', pixels, pixels, source, '--out', path.join(iconset, name)], { stdio: 'ignore' })
+    }
+  }
+  await run('iconutil', ['-c', 'icns', iconset, '-o', path.join(appPath, 'Contents', 'Resources', 'AppIcon.icns')])
+}
+
 async function writeLauncher(appPath, version) {
   const contentsDir = path.join(appPath, 'Contents')
   const macosDir = path.join(contentsDir, 'MacOS')
   await mkdir(macosDir, { recursive: true })
   await writeFile(path.join(contentsDir, 'Info.plist'), plist(version), 'utf8')
-  await writeFile(path.join(macosDir, 'dictray'), launcherScript(), 'utf8')
-  await chmod(path.join(macosDir, 'dictray'), 0o755)
+  await mkdir(path.join(contentsDir, 'Resources'), { recursive: true })
+  await writeAppIcon(appPath)
+  const launcherPath = path.join(macosDir, 'dictray')
+  if (hasCommand('swiftc')) {
+    // A native parent keeps DicTray.app the responsible process, so privacy
+    // prompts and System Settings show "DicTray" instead of "node".
+    log('Compiling the native launcher.')
+    await run('swiftc', [path.join(rootDir, 'scripts', 'macos-launcher.swift'), '-O', '-target', swiftTarget, '-o', launcherPath])
+  } else {
+    log('swiftc not found: using the shell launcher; permissions will be listed under "node".')
+    await writeFile(launcherPath, launcherScript(), 'utf8')
+  }
+  await chmod(launcherPath, 0o755)
 }
 
 async function stageAppBundle(outputDir, version, args) {
@@ -851,6 +943,7 @@ async function main() {
   await rm(buildRoot, { recursive: true, force: true })
 
   const appPath = await stageAppBundle(outputDir, version, args)
+  await assertDeploymentTargets(appPath)
   await maybeCodesign(appPath)
 
   if (!args.dirOnly || args.dmg) {
