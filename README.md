@@ -103,6 +103,38 @@ pnpm dist:mac
 
 The macOS builder copies `ffmpeg` and its non-system dylibs into `DicTray.app/Contents/Resources/runtime/ffmpeg`. It resolves `ffmpeg` from `DICTATION_TRAY_BUNDLE_FFMPEG`, `DICTATION_TRAY_CAPTURE_FFMPEG_BIN`, `STT_FFMPEG_BIN`, or `ffmpeg` on `PATH`.
 
+#### macOS code signing (keeps the Accessibility grant)
+
+macOS ties the Accessibility permission to the app's code signature. An ad-hoc signature (the default when no identity is set) is tied to the exact build, so every rebuild loses the grant until you re-enable DicTray in System Settings > Privacy & Security > Accessibility. Signing with a stable certificate fixes that: the grant then follows the certificate and the fixed identifiers (`com.okzea.dictray`, `com.okzea.dictray.accessibility-helper`, ...), not the build.
+
+Set `DICTRAY_MACOS_SIGN_IDENTITY` to the certificate name (or its SHA-1) and build as usual:
+
+```bash
+DICTRAY_MACOS_SIGN_IDENTITY="DicTray Local Signing" pnpm pack:mac
+```
+
+The builder signs the bundled Node, ffmpeg, every Swift helper and then the app bundle with that identity, and fails if the identity is missing or if a designated requirement still depends on the build's cdhash.
+
+**Self-signed certificate (until okzea has a Developer ID):**
+
+1. Open Keychain Access > Certificate Assistant > Create a Certificate.
+2. Name `DicTray Local Signing`, Identity Type `Self-Signed Root`, Certificate Type `Code Signing`. Create it in the `login` keychain.
+3. Check it is usable: `security find-identity -p codesigning` lists it (as not trusted, which is fine for local builds).
+4. Build once with the variable set, then re-enable DicTray in Accessibility one last time. Later rebuilds signed with the same certificate keep the grant.
+
+The first `codesign` run may ask for keychain access to the private key; choose Always Allow. Keep the certificate: a new one, even with the same name, is a new identity and needs a new grant.
+
+Check a build:
+
+```bash
+codesign -dv --verbose=4 dist/DicTray-macos-arm64/DicTray.app
+codesign -d -r- dist/DicTray-macos-arm64/DicTray.app/Contents/Resources/runtime/app-core/scripts/DicTray
+```
+
+The designated requirement must read like `identifier "com.okzea.dictray.accessibility-helper" and certificate root = H"..."`, never `cdhash H"..."`.
+
+**Developer ID (later):** okzea has a D-U-N-S number, so it can join the Apple Developer Program as an organisation and create a `Developer ID Application` certificate in Xcode > Settings > Accounts. Swap it in with `DICTRAY_MACOS_SIGN_IDENTITY="Developer ID Application: Okzea Co. Ltd. (TEAMID)"`. Switching certificates changes the designated requirement, so users re-grant Accessibility once. Distributing the DMG to other Macs also needs hardened runtime, a secure timestamp and notarization, which this builder does not do yet.
+
 Regenerate the app icon assets from the SVG source:
 
 ```bash
