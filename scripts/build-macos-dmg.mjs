@@ -181,6 +181,8 @@ function plist(version) {
   <string>${version}</string>
   <key>CFBundleVersion</key>
   <string>${version}</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>LSMinimumSystemVersion</key>
   <string>${macosMinimumVersion}</string>
   <key>LSUIElement</key>
@@ -743,11 +745,34 @@ async function stageSttRuntime(runtimeDir, { skipStt = false } = {}) {
   })
 }
 
+// AppIcon.icns from assets/app-icon.png, so Finder, the Dock and the
+// privacy lists in System Settings show DicTray's icon, not a generic one.
+async function writeAppIcon(appPath) {
+  if (!hasCommand('sips') || !hasCommand('iconutil')) {
+    log('sips or iconutil not found: the app will have no icon.')
+    return
+  }
+  const source = path.join(rootDir, 'assets', 'app-icon.png')
+  const iconset = path.join(buildRoot, 'AppIcon.iconset')
+  await rm(iconset, { recursive: true, force: true })
+  await mkdir(iconset, { recursive: true })
+  for (const size of [16, 32, 128, 256, 512]) {
+    for (const scale of [1, 2]) {
+      const pixels = String(size * scale)
+      const name = scale === 1 ? `icon_${size}x${size}.png` : `icon_${size}x${size}@2x.png`
+      await run('sips', ['-z', pixels, pixels, source, '--out', path.join(iconset, name)], { stdio: 'ignore' })
+    }
+  }
+  await run('iconutil', ['-c', 'icns', iconset, '-o', path.join(appPath, 'Contents', 'Resources', 'AppIcon.icns')])
+}
+
 async function writeLauncher(appPath, version) {
   const contentsDir = path.join(appPath, 'Contents')
   const macosDir = path.join(contentsDir, 'MacOS')
   await mkdir(macosDir, { recursive: true })
   await writeFile(path.join(contentsDir, 'Info.plist'), plist(version), 'utf8')
+  await mkdir(path.join(contentsDir, 'Resources'), { recursive: true })
+  await writeAppIcon(appPath)
   const launcherPath = path.join(macosDir, 'dictray')
   if (hasCommand('swiftc')) {
     // A native parent keeps DicTray.app the responsible process, so privacy
