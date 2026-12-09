@@ -17,7 +17,7 @@ async function waitFor(check, timeoutMs = 5000) {
 
 function service(name, secret, onRemotePresence = async () => {}) {
   return new NearbyDuckingService({
-    config: { enabled: true, port: PORT, deviceName: name, sharedSecret: secret },
+    config: { enabled: true, port: PORT, deviceName: name, sharedSecret: secret, scanTargets: [] },
     getDuckingLevel: () => 0.3,
     onRemotePresence,
     logger: () => {}
@@ -52,7 +52,7 @@ test('paired devices hear signed presence with the inference port; strangers do 
 test('pairing completes on both sides even when the host accept is lost', async () => {
   const results = {}
   const make = (name) => new NearbyDuckingService({
-    config: { enabled: true, port: PORT, deviceName: name },
+    config: { enabled: true, port: PORT, deviceName: name, scanTargets: [] },
     getDuckingLevel: () => 0.3,
     onPairingComplete: async (result) => {
       results[name] = result.sharedSecret
@@ -134,7 +134,7 @@ test('a joiner announces itself first, so the host offers at once', async () => 
 test('a joiner that hears no offer warns', async () => {
   const events = []
   const make = (name) => new NearbyDuckingService({
-    config: { enabled: true, port: PORT, deviceName: name },
+    config: { enabled: true, port: PORT, deviceName: name, scanTargets: [] },
     getDuckingLevel: () => 0.3,
     onPairingEvent: async (event) => events.push(`${name}:${event.type}`),
     logger: () => {}

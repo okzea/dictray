@@ -28,7 +28,7 @@ import {
 } from '../src/capture-protocol.mjs'
 import { buildLinuxLauncherManifest, ensureLinuxProductSetup } from '../src/linux-product-integration.mjs'
 import { launchLinuxNativeUi } from '../src/linux-native-ui.mjs'
-import { NearbyDuckingService } from '../src/nearby-ducking.mjs'
+import { NearbyDuckingService, PAIRING_TTL_MS } from '../src/nearby-ducking.mjs'
 import { SHARED_INFERENCE_DEFAULT_PORT, SharedInferenceClient, SharedInferenceServer } from '../src/shared-inference.mjs'
 import { isWindowsAutostartEnabled, setWindowsAutostart } from '../src/windows-autostart.mjs'
 import { checkForUpdate, releasesPageUrl } from '../src/update-check.mjs'
@@ -5769,10 +5769,10 @@ async function startNearbyDuckingPairingHost() {
     showNotification(APP_NAME, 'Nearby ducking could not start on this device.')
     return
   }
-  const pairing = nearbyDucking.beginPairingHost({ ttlMs: 120000 })
+  const pairing = nearbyDucking.beginPairingHost({ ttlMs: PAIRING_TTL_MS })
   clipboard.writeText(pairing.code)
   rebuildMenu()
-  showNotification(APP_NAME, `Nearby ducking code: ${pairing.code}. It was copied and expires in 2 minutes.`)
+  showNotification(APP_NAME, `Nearby ducking code: ${pairing.code}. It was copied and expires in 5 minutes.`)
 }
 
 async function connectNearbyDuckingPairing() {
@@ -5795,7 +5795,7 @@ async function connectNearbyDuckingPairing() {
   }
 
   showNotification(APP_NAME, 'Looking for the nearby DicTray pairing host...')
-  await nearbyDucking.joinPairingCode(code, { timeoutMs: 120000 }).catch((error) => {
+  await nearbyDucking.joinPairingCode(code, { timeoutMs: PAIRING_TTL_MS }).catch((error) => {
     showNotification(APP_NAME, compactText(error?.message || error || 'Nearby ducking pairing failed.', 160))
   })
 }
@@ -7428,6 +7428,11 @@ function startHotkeyBridge() {
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true
   })
+  if (process.platform === 'darwin') {
+    // The first helper may ask for Accessibility; every later spawn (the
+    // retry, the UI automation helper) inherits this and stays quiet.
+    process.env.DICTRAY_AX_PROMPT = '0'
+  }
   hotkeyBridge = bridge
   setShortcutReleaseEventsAvailable(true)
 
@@ -7835,9 +7840,16 @@ async function replaceSpeechProvider(sttConfig) {
   }, stateDir)
 }
 
+// macOS asks the user before an app may listen, so a Mac only listens for
+// links while it shares its speech model; other systems always accept them.
+function nearbyAcceptsLinks() {
+  return process.platform !== 'darwin' || sharedInferenceHostEnabled
+}
+
 function effectiveNearbyDuckingConfig({ enabled = nearbyDuckingEnabled } = {}) {
   return {
     ...(runtimeConfig?.nearbyDucking || {}),
+    acceptLinks: nearbyAcceptsLinks(),
     enabled: Boolean(enabled),
     sharedSecret: String(nearbyDuckingSharedSecret || runtimeConfig?.nearbyDucking?.sharedSecret || '').trim()
   }
@@ -7992,6 +8004,7 @@ function restartSharedInference() {
 
 async function restartSharedInferenceNow() {
   await stopSharedInference()
+  await nearbyDucking?.setAcceptLinks?.(nearbyAcceptsLinks())
   if (!sharedInferencePairingReady()) {
     return
   }
