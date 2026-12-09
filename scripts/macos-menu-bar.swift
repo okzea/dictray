@@ -62,6 +62,7 @@ struct StatePayload: Decodable {
   let phase: String?
   let phaseLabel: String?
   let dictating: Bool?
+  let linked: Bool?
   let menu: [MenuPayload]?
   let quit: Bool?
 }
@@ -80,6 +81,7 @@ final class StatusMenuController: NSObject, NSApplicationDelegate {
   private var lastRenderedState = ""
   private var statusIcon: NSImage?
   private var activeStatusIcon: NSImage?
+  private var linkedStatusIcon: NSImage?
 
   init(statePath: String, commandPath: String) {
     self.statePath = statePath
@@ -93,6 +95,7 @@ final class StatusMenuController: NSObject, NSApplicationDelegate {
     activeStatusIcon = makeActiveStatusIcon(
       logo: loadStatusIcon(named: "dictray-logo-dark.png", template: false, size: NSSize(width: 15, height: 15))
     )
+    linkedStatusIcon = makeTintedStatusIcon(statusIcon, color: .systemBlue)
     if statusIcon != nil || activeStatusIcon != nil {
       statusItem.length = 26
     }
@@ -136,7 +139,7 @@ final class StatusMenuController: NSObject, NSApplicationDelegate {
   private func render(_ payload: StatePayload) {
     let phase = (payload.phase ?? "idle").trimmingCharacters(in: .whitespacesAndNewlines)
     let dictating = payload.dictating == true || phase != "idle"
-    configureStatusButton(dictating: dictating, tooltip: payload.phaseLabel ?? phase)
+    configureStatusButton(dictating: dictating, linked: payload.linked == true, tooltip: payload.phaseLabel ?? phase)
 
     let menu = NSMenu()
     appendMenuItems(payload.menu ?? [], to: menu)
@@ -165,6 +168,22 @@ final class StatusMenuController: NSObject, NSApplicationDelegate {
     return nil
   }
 
+  // The template D filled with a color. Not a template image, so the menu bar
+  // keeps the color; systemBlue reads well on light and dark bars.
+  private func makeTintedStatusIcon(_ base: NSImage?, color: NSColor) -> NSImage? {
+    guard let base else {
+      return nil
+    }
+    let image = NSImage(size: base.size, flipped: false) { rect in
+      base.draw(in: rect)
+      color.set()
+      rect.fill(using: .sourceAtop)
+      return true
+    }
+    image.isTemplate = false
+    return image
+  }
+
   private func makeActiveStatusIcon(logo: NSImage?) -> NSImage? {
     guard let logo else {
       return nil
@@ -188,14 +207,17 @@ final class StatusMenuController: NSObject, NSApplicationDelegate {
     return image
   }
 
-  private func configureStatusButton(dictating: Bool, tooltip: String) {
+  private func configureStatusButton(dictating: Bool, linked: Bool = false, tooltip: String) {
     guard let button = statusItem.button else {
       return
     }
 
+    // Recording wins over linked, linked over idle.
     let icon = dictating
       ? (activeStatusIcon ?? statusIcon)
-      : (statusIcon ?? activeStatusIcon)
+      : linked
+        ? (linkedStatusIcon ?? statusIcon)
+        : (statusIcon ?? activeStatusIcon)
 
     if let icon {
       button.title = ""

@@ -1411,6 +1411,8 @@ function buildGnomePanelPayload() {
     phase: String(voiceState?.phase || 'idle').trim() || 'idle',
     phaseLabel: phaseLabel().replace('State: ', ''),
     dictating: isActiveDictationPhase(voiceState?.phase),
+    // A shared speech link is up: the tray shows its D in blue.
+    linked: Boolean(sharedInferenceLinkText()),
     rewriteEnabled: Boolean(rewriteEnabled),
     duckingEnabled: Boolean(duckingEnabled),
     hotkey: trayHotkey,

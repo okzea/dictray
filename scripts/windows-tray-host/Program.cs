@@ -44,6 +44,11 @@ internal sealed class TrayHostContext : ApplicationContext
     private readonly string _statePath;
     private readonly string _commandPath;
     private readonly NotifyIcon _notifyIcon;
+    // The D as shipped, blue while a speech link is up, green while dictating.
+    private readonly Icon _idleIcon;
+    private readonly Icon _linkedIcon;
+    private readonly Icon _activeIcon;
+    private Icon? _shownIcon;
     private readonly ContextMenuStrip _contextMenuTrigger;
     private readonly NativeMenuWindow _menuWindow = new();
     private readonly System.Windows.Forms.Timer _timer;
@@ -67,9 +72,13 @@ internal sealed class TrayHostContext : ApplicationContext
             ShowNativeMenu();
         };
 
+        _idleIcon = LoadIcon(iconPath);
+        _linkedIcon = TintLetter(_idleIcon, Color.FromArgb(59, 130, 246));
+        _activeIcon = TintLetter(_idleIcon, Color.FromArgb(34, 197, 94));
+        _shownIcon = _idleIcon;
         _notifyIcon = new NotifyIcon
         {
-            Icon = LoadIcon(iconPath),
+            Icon = _idleIcon,
             Text = "DicTray",
             Visible = true,
             ContextMenuStrip = _contextMenuTrigger
@@ -101,6 +110,44 @@ internal sealed class TrayHostContext : ApplicationContext
         }
 
         return SystemIcons.Application;
+    }
+
+    // Recolors the light letter and keeps the dark tile, blending the
+    // anti-aliased edge so the D stays smooth at tray size.
+    private static Icon TintLetter(Icon source, Color tint)
+    {
+        try
+        {
+            using var sized = new Icon(source, SystemInformation.SmallIconSize);
+            using var bitmap = sized.ToBitmap();
+            for (var y = 0; y < bitmap.Height; y++)
+            {
+                for (var x = 0; x < bitmap.Width; x++)
+                {
+                    var pixel = bitmap.GetPixel(x, y);
+                    if (pixel.A == 0)
+                    {
+                        continue;
+                    }
+                    var light = Math.Min(pixel.R, Math.Min(pixel.G, pixel.B));
+                    var weight = Math.Clamp((light - 60) / 160.0, 0.0, 1.0);
+                    if (weight <= 0)
+                    {
+                        continue;
+                    }
+                    bitmap.SetPixel(x, y, Color.FromArgb(
+                        pixel.A,
+                        (int)(pixel.R + ((tint.R - pixel.R) * weight)),
+                        (int)(pixel.G + ((tint.G - pixel.G) * weight)),
+                        (int)(pixel.B + ((tint.B - pixel.B) * weight))));
+                }
+            }
+            return Icon.FromHandle(bitmap.GetHicon());
+        }
+        catch
+        {
+            return source;
+        }
     }
 
     private void OnTrayMouseUp(object? sender, MouseEventArgs eventArgs)
@@ -210,6 +257,12 @@ internal sealed class TrayHostContext : ApplicationContext
         }
 
         _notifyIcon.Text = TrimNotifyText(BuildTooltip(state));
+        var icon = state.Dictating ? _activeIcon : state.Linked ? _linkedIcon : _idleIcon;
+        if (!ReferenceEquals(icon, _shownIcon))
+        {
+            _shownIcon = icon;
+            _notifyIcon.Icon = icon;
+        }
     }
 
     private static string BuildTooltip(TrayState state)
@@ -412,6 +465,7 @@ internal sealed class TrayState
     public string Phase { get; set; } = "idle";
     public string PhaseLabel { get; set; } = "idle";
     public bool Dictating { get; set; }
+    public bool Linked { get; set; }
     public bool Quit { get; set; }
     public List<MenuPayload>? Menu { get; set; }
 }
