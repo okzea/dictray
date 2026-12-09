@@ -109,3 +109,24 @@ test('a replayed presence message is handled only once', async () => {
     await peer.dispose()
   }
 })
+
+test('a joiner announces itself first, so the host offers at once', async () => {
+  const host = service('pc', '')
+  const joiner = service('mac', '')
+  await host.start()
+  await joiner.start()
+  const sent = []
+  const sendRaw = joiner.sendRaw.bind(joiner)
+  joiner.sendRaw = (message) => {
+    sent.push(message.type)
+    sendRaw(message)
+  }
+  try {
+    const { code } = host.beginPairingHost()
+    await joiner.joinPairingCode(code, { timeoutMs: 30000 })
+    assert.equal(sent[0], 'pair-seek', 'the joiner sends before it has heard any offer')
+  } finally {
+    await host.dispose()
+    await joiner.dispose()
+  }
+})

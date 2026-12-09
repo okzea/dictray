@@ -319,6 +319,7 @@ export class NearbyDuckingService {
         resolve,
         reject,
         retryTimer: setInterval(() => {
+          this.sendPairSeek()
           this.sendPairRequestsForKnownOffers()
         }, 1000),
         expiryTimer: setTimeout(() => {
@@ -328,7 +329,22 @@ export class NearbyDuckingService {
         }, Math.max(30000, Number(timeoutMs) || 120000))
       }
       this.pendingJoinPairing = pairing
+      this.sendPairSeek()
       this.sendPairRequestsForKnownOffers()
+    })
+  }
+
+  // The joiner speaks first: macOS only asks for Local Network access when an
+  // app sends, and until it is granted the host's offers never arrive. A host
+  // that hears a seek also answers with its offer right away.
+  sendPairSeek() {
+    this.sendRaw({
+      protocol: PROTOCOL,
+      version: VERSION,
+      type: 'pair-seek',
+      deviceId: this.config.deviceId,
+      deviceName: this.config.deviceName,
+      ts: nowMs()
     })
   }
 
@@ -536,12 +552,15 @@ export class NearbyDuckingService {
     const type = String(message?.type || '').trim()
     return message?.protocol === PROTOCOL
       && message?.version === VERSION
-      && ['pair-offer', 'pair-request', 'pair-accept'].includes(type)
+      && ['pair-seek', 'pair-offer', 'pair-request', 'pair-accept'].includes(type)
       && String(message.deviceId || '').trim() !== this.config.deviceId
   }
 
   async handlePairingMessage(message, remote) {
     switch (String(message?.type || '').trim()) {
+      case 'pair-seek':
+        this.broadcastPairingOffer()
+        return
       case 'pair-offer':
         this.handlePairingOffer(message, remote)
         return
