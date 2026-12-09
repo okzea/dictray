@@ -1,0 +1,68 @@
+// Pieces of the macOS capture helper that do not need ffmpeg or a Mac, kept
+// apart so they can be tested anywhere.
+
+/**
+ * Resolves once the recorder delivers its first audio bytes, which is when
+ * avfoundation has really opened the microphone. ffmpeg itself starts long
+ * before that (device open, format probing, a first-run Microphone prompt), and
+ * anything said in between never reaches the recording.
+ *
+ * Rejects if the recorder exits first or nothing arrives within timeoutMs.
+ * Resolves with the milliseconds waited.
+ */
+export function waitForFirstAudio(recorder, { timeoutMs = 8000, now = Date.now } = {}) {
+  const startedAt = now()
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const finish = (error) => {
+      if (settled) {
+        return
+      }
+      settled = true
+      clearTimeout(timer)
+      recorder.stdout?.off?.('data', onData)
+      recorder.off?.('exit', onExit)
+      recorder.off?.('error', onError)
+      if (error) {
+        reject(error)
+      } else {
+        resolve(Math.max(0, now() - startedAt))
+      }
+    }
+    const onData = (chunk) => {
+      if (chunk?.length) {
+        finish(null)
+      }
+    }
+    const onExit = () => finish(new Error('macOS audio capture stopped before the microphone opened.'))
+    const onError = (error) => finish(error instanceof Error ? error : new Error(String(error)))
+    const timer = setTimeout(() => {
+      finish(new Error('The microphone did not start. If macOS asked for Microphone access, allow it and try again.'))
+    }, Math.max(1, Number(timeoutMs) || 8000))
+
+    recorder.stdout?.on('data', onData)
+    recorder.on('exit', onExit)
+    recorder.on('error', onError)
+  })
+}
+
+// A 16-bit PCM WAV file around raw little-endian samples.
+export function buildWavFile(pcm, { sampleRate = 16000, channels = 1 } = {}) {
+  const data = Buffer.isBuffer(pcm) ? pcm : Buffer.from(pcm || [])
+  const bytesPerSample = 2
+  const header = Buffer.alloc(44)
+  header.write('RIFF', 0, 'ascii')
+  header.writeUInt32LE(36 + data.length, 4)
+  header.write('WAVE', 8, 'ascii')
+  header.write('fmt ', 12, 'ascii')
+  header.writeUInt32LE(16, 16)
+  header.writeUInt16LE(1, 20)
+  header.writeUInt16LE(channels, 22)
+  header.writeUInt32LE(sampleRate, 24)
+  header.writeUInt32LE(sampleRate * channels * bytesPerSample, 28)
+  header.writeUInt16LE(channels * bytesPerSample, 32)
+  header.writeUInt16LE(bytesPerSample * 8, 34)
+  header.write('data', 36, 'ascii')
+  header.writeUInt32LE(data.length, 40)
+  return Buffer.concat([header, data])
+}

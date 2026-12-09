@@ -7688,6 +7688,11 @@ async function handleCaptureBackendEvent(message = {}) {
   switch (type) {
     case CAPTURE_EVENT_RECORDING_STATE: {
       const nextPhase = String(payload?.phase || voiceState.phase || 'idle').trim() || 'idle'
+      if (Number.isFinite(payload?.captureOpenMs)) {
+        // How long the microphone took to deliver audio after the recorder started.
+        console.log(`[dictray] Microphone open after ${Math.round(payload.captureOpenMs)} ms.`)
+        void appendDiagnosticsLog('capture-open', { captureOpenMs: payload.captureOpenMs })
+      }
       if (captureBackendId() === 'native') {
         if (nextPhase === 'listening' && captureRecordingPhase !== 'listening') {
           maybePlayCaptureEarcon('listen')

@@ -1,8 +1,6 @@
 import { spawn } from 'node:child_process'
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
-import os from 'node:os'
-import path from 'node:path'
 import readline from 'node:readline'
+import { buildWavFile, waitForFirstAudio } from './macos-capture-audio.mjs'
 import {
   CAPTURE_COMMAND_CANCEL_RECORDING,
   CAPTURE_COMMAND_CONFIGURE,
@@ -29,7 +27,8 @@ const CAPTURE_CHANNELS = 1
 const MIN_RECORDING_MS = 650
 const STOP_TAIL_GRACE_MS = 180
 const STOP_SIGNAL_GRACE_MS = 1800
-const CAPTURE_STARTUP_GRACE_MS = 450
+// How long to wait for avfoundation to open the microphone before giving up.
+const CAPTURE_OPEN_TIMEOUT_MS = 8000
 
 let preferredInputDeviceId = ''
 let availableDevices = []
@@ -269,13 +268,6 @@ function buildCaptureDeviceMetadata(device) {
   }
 }
 
-async function removeRecordingFiles(state) {
-  if (!state?.tempDir) {
-    return
-  }
-  await rm(state.tempDir, { recursive: true, force: true }).catch(() => {})
-}
-
 function clearPendingStopTimer(state = recordingState) {
   if (state?.pendingStopTimer) {
     clearTimeout(state.pendingStopTimer)
@@ -283,7 +275,9 @@ function clearPendingStopTimer(state = recordingState) {
   }
 }
 
-function spawnFfmpegRecorder(device, outputPath) {
+// Raw PCM on stdout rather than a WAV file: the first bytes tell us when the
+// microphone is really open, which a file being written does not.
+function spawnFfmpegRecorder(device) {
   return spawn(FFMPEG_BIN, [
     '-hide_banner',
     '-y',
@@ -296,20 +290,13 @@ function spawnFfmpegRecorder(device, outputPath) {
     String(CAPTURE_CHANNELS),
     '-ar',
     String(CAPTURE_SAMPLE_RATE),
-    '-acodec',
-    'pcm_s16le',
-    outputPath
+    '-f',
+    's16le',
+    'pipe:1'
   ], {
-    stdio: ['pipe', 'ignore', 'pipe'],
+    stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true
   })
-}
-
-async function waitForRecorderStartup(state) {
-  await new Promise((resolve) => setTimeout(resolve, CAPTURE_STARTUP_GRACE_MS))
-  if (state.exited) {
-    throw new Error(recentRecordingError(state) || 'macOS audio capture stopped immediately.')
-  }
 }
 
 async function selectedDeviceForRecording() {
@@ -317,24 +304,6 @@ async function selectedDeviceForRecording() {
     await refreshAudioDevices()
   }
   return currentSelectedDevice()
-}
-
-async function verifyRecorderStartup(state) {
-  try {
-    await waitForRecorderStartup(state)
-  } catch (error) {
-    if (recordingState !== state || state.stopping || state.cancelled || shuttingDown) {
-      return
-    }
-    recordingState = null
-    state.cancelled = true
-    await stopRecorderProcess(state).catch(() => {})
-    await removeRecordingFiles(state)
-    reportInputLevel(0)
-    reportRecordingState('idle')
-    reportError(compact(error?.message || error || 'macOS audio capture stopped immediately.'))
-    void syncInputDevices().catch(() => {})
-  }
 }
 
 async function startRecording() {
@@ -347,15 +316,12 @@ async function startRecording() {
     throw new Error('No macOS audio input is available for native capture.')
   }
 
-  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'dictray-macos-capture-'))
-  const outputPath = path.join(tempDir, 'recording.wav')
   const captureDevice = buildCaptureDeviceMetadata(selectedDevice)
-  const processHandle = spawnFfmpegRecorder(selectedDevice, outputPath)
+  const processHandle = spawnFfmpegRecorder(selectedDevice)
   const state = {
     process: processHandle,
     stderr: readline.createInterface({ input: processHandle.stderr }),
-    tempDir,
-    outputPath,
+    pcmChunks: [],
     captureDevice,
     recentLines: [],
     startedAt: nowMs(),
@@ -377,19 +343,21 @@ async function startRecording() {
   state.stderr.on('line', (line) => {
     rememberLine(state, line)
   })
+  processHandle.stdout.on('data', (chunk) => {
+    state.pcmChunks.push(chunk)
+  })
   processHandle.on('error', (error) => {
     rememberLine(state, String(error?.message || error))
+    if (!processHandle.pid) {
+      // Never started (ffmpeg missing): no exit or close event will follow.
+      state.exited = true
+      state.resolveExit?.()
+    }
   })
   processHandle.on('exit', (code, signal) => {
     state.exited = true
     state.exitCode = code
     state.exitSignal = signal || ''
-    try {
-      state.stderr.close()
-    } catch {
-      // ignore
-    }
-    state.resolveExit?.()
 
     if (recordingState !== state || state.stopping || state.cancelled || shuttingDown) {
       return
@@ -399,19 +367,46 @@ async function startRecording() {
     reportInputLevel(0)
     reportRecordingState('idle')
     reportError(recentRecordingError(state) || 'macOS audio capture stopped unexpectedly.')
-    void removeRecordingFiles(state).catch(() => {})
     void syncInputDevices().catch(() => {})
   })
+  // 'close' rather than 'exit': it comes once stdout is drained, so the
+  // recording holds every sample ffmpeg flushed on its way out.
+  processHandle.on('close', () => {
+    state.exited = true
+    try {
+      state.stderr.close()
+    } catch {
+      // ignore
+    }
+    state.resolveExit?.()
+  })
 
+  // Report "listening" (and answer the start command, which is what the
+  // control pipe's "listening" event waits for) only once audio is flowing.
+  let openMs = 0
+  try {
+    openMs = await waitForFirstAudio(processHandle, { timeoutMs: CAPTURE_OPEN_TIMEOUT_MS })
+  } catch (error) {
+    state.cancelled = true
+    await stopRecorderProcess(state).catch(() => {})
+    void syncInputDevices().catch(() => {})
+    throw new Error(recentRecordingError(state) || compact(error?.message || error))
+  }
+
+  // Audio before this point does not exist, so recording time starts here.
+  state.startedAt = nowMs()
   recordingState = state
-  reportRecordingState('listening')
+  reportRecordingState('listening', { captureOpenMs: openMs })
   reportInputLevel(0)
   reportInputDevices()
-  void verifyRecorderStartup(state)
 }
 
 async function stopRecorderProcess(state) {
-  if (!state?.process || state.exited) {
+  if (!state?.process) {
+    return
+  }
+  if (state.exited) {
+    await state.exitPromise.catch(() => {})
     return
   }
 
@@ -466,13 +461,14 @@ async function finalizeRecording(state) {
       return
     }
 
-    const fileStats = await stat(state.outputPath).catch(() => null)
-    if (!fileStats?.size) {
+    const pcm = Buffer.concat(state.pcmChunks)
+    state.pcmChunks = []
+    if (!pcm.length) {
       throw new Error(recentRecordingError(state) || 'macOS native capture recorded an empty audio file.')
     }
 
-    const audioBuffer = await readFile(state.outputPath)
-    const recordingMs = Math.max(0, nowMs() - state.startedAt)
+    const audioBuffer = buildWavFile(pcm, { sampleRate: CAPTURE_SAMPLE_RATE, channels: CAPTURE_CHANNELS })
+    const recordingMs = Math.round(pcm.length / (CAPTURE_SAMPLE_RATE * CAPTURE_CHANNELS * 2) * 1000)
     const result = await sendAudioSubmission(audioBuffer, state.captureDevice, recordingMs)
     if (!result?.ok && !result?.cancelled) {
       reportError(result?.error || 'Dictation failed.')
@@ -483,7 +479,6 @@ async function finalizeRecording(state) {
     if (recordingState === state) {
       recordingState = null
     }
-    await removeRecordingFiles(state)
     reportInputDevices()
   }
 }
@@ -542,7 +537,6 @@ async function cancelRecording() {
     recordingState = null
   }
   await stopRecorderProcess(state).catch(() => {})
-  await removeRecordingFiles(state)
   reportRecordingState('idle')
   reportInputLevel(0)
   reportInputDevices()
@@ -566,7 +560,6 @@ async function discardRecordingForShutdown() {
   const state = recordingState
   recordingState = null
   await stopRecorderProcess(state).catch(() => {})
-  await removeRecordingFiles(state)
   reportInputLevel(0)
 }
 
