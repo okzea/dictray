@@ -7861,6 +7861,11 @@ async function logNearbyDuckingPairingEvent(event = {}) {
     showNotification(APP_NAME, 'Nearby ducking pairing request received, but the code did not match.')
   } else if (type === 'accept-received') {
     console.log(`[dictray] Nearby ducking pairing accept received${peer ? ` from ${peer}` : ''}.`)
+  } else if (type === 'no-offers') {
+    console.warn('[dictray] Nearby ducking pairing: no offers received yet.')
+    showNotification(APP_NAME, process.platform === 'darwin'
+      ? 'No pairing offer received yet. Make sure the other device shows its code, and that the macOS Firewall allows incoming connections for DicTray.'
+      : 'No pairing offer received yet. Make sure the other device shows its code, and that the firewall allows DicTray on this network.')
   } else if (type === 'join-timeout') {
     console.log('[dictray] Nearby ducking pairing timed out.')
   }

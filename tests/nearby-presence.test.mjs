@@ -130,3 +130,23 @@ test('a joiner announces itself first, so the host offers at once', async () => 
     await joiner.dispose()
   }
 })
+
+test('a joiner that hears no offer warns', async () => {
+  const events = []
+  const make = (name) => new NearbyDuckingService({
+    config: { enabled: true, port: PORT, deviceName: name },
+    getDuckingLevel: () => 0.3,
+    onPairingEvent: async (event) => events.push(`${name}:${event.type}`),
+    logger: () => {}
+  })
+  const joiner = make('mac')
+  await joiner.start()
+  try {
+    // Cleared below without settling; nothing awaits it.
+    void joiner.joinPairingCode('ABC-DEF', { timeoutMs: 30000 }).catch(() => null)
+    assert.ok(await waitFor(() => events.includes('mac:no-offers'), 12000), 'no warning without a host')
+    joiner.clearJoinPairing()
+  } finally {
+    await joiner.dispose()
+  }
+})

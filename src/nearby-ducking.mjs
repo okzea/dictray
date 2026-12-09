@@ -3,6 +3,7 @@ import dgram from 'node:dgram'
 import os from 'node:os'
 
 const PROTOCOL = 'dictray.nearby-ducking'
+export const PAIRING_NO_OFFER_WARNING_MS = 8000
 const VERSION = 1
 const BROADCAST_HOST = '255.255.255.255'
 // Signed messages older or newer than this are dropped, and each one is
@@ -322,6 +323,13 @@ export class NearbyDuckingService {
           this.sendPairSeek()
           this.sendPairRequestsForKnownOffers()
         }, 1000),
+        // Silence this long almost always means the network drops packets
+        // from the other device (a firewall); the join keeps waiting.
+        noOfferTimer: setTimeout(() => {
+          if (!pairing.offerSeen) {
+            this.reportPairingEvent('no-offers')
+          }
+        }, PAIRING_NO_OFFER_WARNING_MS),
         expiryTimer: setTimeout(() => {
           this.clearJoinPairing()
           this.reportPairingEvent('join-timeout')
@@ -367,6 +375,9 @@ export class NearbyDuckingService {
     }
     if (pairing?.expiryTimer) {
       clearTimeout(pairing.expiryTimer)
+    }
+    if (pairing?.noOfferTimer) {
+      clearTimeout(pairing.noOfferTimer)
     }
   }
 
@@ -591,6 +602,9 @@ export class NearbyDuckingService {
       expiresAt,
       address: String(remote?.address || '').trim()
     })
+    if (this.pendingJoinPairing) {
+      this.pendingJoinPairing.offerSeen = true
+    }
     this.reportPairingEvent('offer-received', {
       pairingId,
       peerDeviceId: deviceId,
