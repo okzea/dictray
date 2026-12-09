@@ -573,7 +573,9 @@ function linuxShortcutExpression(accelerator) {
   }).join(' + ')
 }
 
-class HeadlessGlobalShortcut {
+// Stands in for Electron's globalShortcut on headless hosts (macOS, Linux,
+// Windows); keep its surface in step with every call tray/main.mjs makes.
+export class HeadlessGlobalShortcut {
   constructor() {
     this._registrations = new Map()
     this._pollTimer = null
@@ -597,6 +599,17 @@ class HeadlessGlobalShortcut {
       callback
     })
     return this._restart()
+  }
+
+  unregister(accelerator) {
+    if (!this._registrations.delete(String(accelerator || ''))) {
+      return
+    }
+    this._restart()
+  }
+
+  isRegistered(accelerator) {
+    return this._registrations.has(String(accelerator || ''))
   }
 
   unregisterAll() {
