@@ -7923,7 +7923,13 @@ async function logNearbyDuckingPairingEvent(event = {}) {
   } else if (type === 'request-received') {
     console.log(`[dictray] Nearby ducking pairing request received${peer ? ` from ${peer}` : ''}.`)
   } else if (type === 'request-rejected') {
-    showNotification(APP_NAME, 'Nearby ducking pairing request received, but the code did not match.')
+    // The last wrong code cancels the pairing; that event says so instead.
+    if (event?.attemptsLeft !== 0) {
+      showNotification(APP_NAME, 'Nearby ducking pairing request received, but the code did not match.')
+    }
+  } else if (type === 'pairing-cancelled') {
+    rebuildMenu()
+    showNotification(APP_NAME, 'Nearby ducking pairing cancelled after too many wrong codes. Start pairing again to get a new code.')
   } else if (type === 'accept-received') {
     console.log(`[dictray] Nearby ducking pairing accept received${peer ? ` from ${peer}` : ''}.`)
   } else if (type === 'no-offers') {

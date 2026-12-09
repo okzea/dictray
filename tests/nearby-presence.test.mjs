@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { NearbyDuckingService } from '../src/nearby-ducking.mjs'
+import { MAX_PAIRING_FAILURES, NearbyDuckingService } from '../src/nearby-ducking.mjs'
 
 const PORT = 47391
 
@@ -147,6 +147,93 @@ test('a joiner that hears no offer warns', async () => {
     assert.ok(await waitFor(() => events.includes('mac:no-offers'), 12000), 'no warning without a host')
     joiner.clearJoinPairing()
   } finally {
+    await joiner.dispose()
+  }
+})
+
+function pairingHost(name, events) {
+  return new NearbyDuckingService({
+    config: { enabled: true, port: PORT, deviceName: name, scanTargets: [] },
+    getDuckingLevel: () => 0.3,
+    onPairingEvent: async (event) => events.push(event),
+    logger: () => {}
+  })
+}
+
+function guess(pairingId, proof) {
+  return {
+    protocol: 'dictray.nearby-ducking',
+    version: 1,
+    type: 'pair-request',
+    pairingId,
+    deviceId: 'guesser',
+    deviceName: 'guesser',
+    publicKey: 'AAAA',
+    proof,
+    ts: Date.now()
+  }
+}
+
+const wrongProof = (index) => String(index).padStart(2, '0').repeat(32)
+
+test(`a host cancels its code after ${MAX_PAIRING_FAILURES} wrong guesses`, async () => {
+  const events = []
+  const host = pairingHost('pc', events)
+  await host.start()
+  try {
+    host.beginPairingHost()
+    const { pairingId } = host.pendingHostPairing
+    for (let index = 1; index < MAX_PAIRING_FAILURES; index += 1) {
+      assert.equal(await host.handlePairingRequest(guess(pairingId, wrongProof(index))), null)
+      // A resend of the same wrong proof is not another guess.
+      await host.handlePairingRequest(guess(pairingId, wrongProof(index)))
+    }
+    assert.ok(host.pendingHostPairing, 'still pairing before the last allowed guess')
+    assert.equal(events.filter((event) => event.type === 'request-rejected').length, MAX_PAIRING_FAILURES - 1)
+
+    await host.handlePairingRequest(guess(pairingId, wrongProof(MAX_PAIRING_FAILURES)))
+    assert.equal(host.pendingHostPairing, null)
+    assert.equal(host.currentPairingOffer(), null)
+    const rejected = events.filter((event) => event.type === 'request-rejected')
+    assert.equal(rejected.at(-1).attemptsLeft, 0)
+    const cancelled = events.find((event) => event.type === 'pairing-cancelled')
+    assert.equal(cancelled?.reason, 'too_many_attempts')
+    assert.equal(cancelled?.pairingId, pairingId)
+  } finally {
+    await host.dispose()
+  }
+})
+
+test('the right code still pairs after a few wrong guesses', async () => {
+  const events = []
+  const results = {}
+  const host = new NearbyDuckingService({
+    config: { enabled: true, port: PORT, deviceName: 'pc', scanTargets: [] },
+    getDuckingLevel: () => 0.3,
+    onPairingEvent: async (event) => events.push(event),
+    onPairingComplete: async (result) => { results.pc = result.sharedSecret },
+    logger: () => {}
+  })
+  const joiner = new NearbyDuckingService({
+    config: { enabled: true, port: PORT, deviceName: 'mac', scanTargets: [] },
+    getDuckingLevel: () => 0.3,
+    onPairingComplete: async (result) => { results.mac = result.sharedSecret },
+    logger: () => {}
+  })
+  await host.start()
+  await joiner.start()
+  try {
+    const { code } = host.beginPairingHost()
+    const { pairingId } = host.pendingHostPairing
+    for (let index = 1; index < MAX_PAIRING_FAILURES; index += 1) {
+      await host.handlePairingRequest(guess(pairingId, wrongProof(index)))
+    }
+    await joiner.joinPairingCode(code, { timeoutMs: 30000 })
+    assert.ok(results.pc)
+    assert.equal(results.mac, results.pc)
+    assert.ok(!events.some((event) => event.type === 'pairing-cancelled'))
+  } finally {
+    await host.dispose()
     await joiner.dispose()
   }
 })

@@ -16,6 +16,14 @@ export const PAIRING_TTL_MS = 5 * 60 * 1000
 const LINK_BACKOFF_MS = [5000, 30000, 120000]
 const MAX_LINK_STREAMS = 8
 const LINK_STREAM_PING_MS = 15000
+// A pairing code is short enough to guess online: a host cancels its code
+// after this many distinct wrong proofs, so a guesser gets a handful of tries
+// out of ~1e9 codes, and the user starts over with a fresh one.
+export const MAX_PAIRING_FAILURES = 5
+// Pair requests one address may POST over TCP per window. An honest joiner
+// sends at most one a second, and its first right one is accepted.
+export const PAIR_REQUEST_RATE_LIMIT = 10
+export const PAIR_REQUEST_RATE_WINDOW_MS = 10000
 
 // 255.255.255.255 leaves through one interface only on multi-homed Windows
 // machines, and macOS does not loop it back locally; each IPv4 interface's
@@ -170,6 +178,8 @@ export class NearbyDuckingService {
     this.linkBackoff = 0
     this.lastPeerTarget = ''
     this.lastInferencePort = 0
+    // TCP pair-request times per source address, for the rate limit.
+    this.pairRequestTimes = new Map()
   }
 
   reportPairingEvent(type, payload = {}) {
@@ -350,6 +360,10 @@ export class NearbyDuckingService {
       if (type === 'pair-seek') {
         reply = this.currentPairingOffer()
       } else if (type === 'pair-request') {
+        if (!this.allowPairRequest(remote.address)) {
+          response.writeHead(429).end()
+          return
+        }
         reply = await this.handlePairingRequest(message, remote)
       }
     } else if (this.isValidMessage(message)) {
@@ -364,6 +378,27 @@ export class NearbyDuckingService {
       return
     }
     response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(reply))
+  }
+
+  // Sliding-window limit on TCP pair requests per source address.
+  allowPairRequest(address) {
+    const now = nowMs()
+    const key = String(address || '')
+    if (this.pairRequestTimes.size > 256) {
+      for (const [seenKey, times] of this.pairRequestTimes) {
+        if (!times.length || now - times.at(-1) > PAIR_REQUEST_RATE_WINDOW_MS) {
+          this.pairRequestTimes.delete(seenKey)
+        }
+      }
+    }
+    const times = (this.pairRequestTimes.get(key) || []).filter((at) => now - at < PAIR_REQUEST_RATE_WINDOW_MS)
+    if (times.length >= PAIR_REQUEST_RATE_LIMIT) {
+      this.pairRequestTimes.set(key, times)
+      return false
+    }
+    times.push(now)
+    this.pairRequestTimes.set(key, times)
+    return true
   }
 
   signedMessage(type, extra = {}) {
@@ -532,7 +567,9 @@ export class NearbyDuckingService {
       publicKey: ecdh.getPublicKey('base64'),
       expiresAt: nowMs() + Math.max(30000, Number(ttlMs) || PAIRING_TTL_MS),
       broadcastTimer: null,
-      expiryTimer: null
+      expiryTimer: null,
+      // Distinct wrong proofs: a joiner resends the same one every second.
+      failedProofs: new Set()
     }
     pairing.broadcastTimer = setInterval(() => {
       this.broadcastPairingOffer()
@@ -1011,11 +1048,25 @@ export class NearbyDuckingService {
       joinPublicKey
     })
     if (!signaturesMatch(expectedProof, message?.proof)) {
+      const proof = String(message?.proof || '')
+      if (pairing.failedProofs.has(proof)) {
+        return null
+      }
+      pairing.failedProofs.add(proof)
+      const attemptsLeft = Math.max(0, MAX_PAIRING_FAILURES - pairing.failedProofs.size)
       this.reportPairingEvent('request-rejected', {
         pairingId,
         peerDeviceId: joinDeviceId,
-        reason: 'code_mismatch'
+        reason: 'code_mismatch',
+        attemptsLeft
       })
+      if (!attemptsLeft) {
+        this.clearHostPairing()
+        this.reportPairingEvent('pairing-cancelled', {
+          pairingId,
+          reason: 'too_many_attempts'
+        })
+      }
       return null
     }
 
