@@ -12,6 +12,11 @@ const appName = 'DicTray'
 const bundleIdentifier = 'com.okzea.dictray'
 const archName = process.arch === 'arm64' ? 'arm64' : 'x64'
 const packageName = `${appName}-macos-${archName}`
+// A stable identity keeps the designated requirement independent of the
+// cdhash, so macOS keeps the Accessibility (TCC) grant across rebuilds.
+// Unset means ad-hoc ('-'), which macOS treats as a new app on every build.
+const signingIdentity = String(process.env.DICTRAY_MACOS_SIGN_IDENTITY || '').trim() || '-'
+const isAdHocSigning = signingIdentity === '-'
 
 const appCoreEntries = [
   { source: path.join(rootDir, 'src'), destination: 'src' },
@@ -124,7 +129,11 @@ function printHelp() {
     '  STT_FFMPEG_BIN',
     '  ffmpeg on PATH',
     '',
-    'The builder vendors ffmpeg and non-system dylibs under Contents/Resources/runtime/ffmpeg.'
+    'The builder vendors ffmpeg and non-system dylibs under Contents/Resources/runtime/ffmpeg.',
+    '',
+    'Code signing:',
+    '  DICTRAY_MACOS_SIGN_IDENTITY  codesign identity (certificate name or SHA-1).',
+    '                               Unset = ad-hoc, which loses the Accessibility grant on every rebuild.'
   ].join('\n'))
 }
 
@@ -282,11 +291,11 @@ async function stageNodeRuntime(runtimeDir) {
     await changeInstallName(targetNode, dep, `@executable_path/../lib/${path.basename(stagedDep)}`)
   }
 
-  log('Applying ad-hoc signatures to bundled Node.')
+  log(`Signing bundled Node (${signingLabel()}).`)
   for (const libraryPath of [...copied.values()].sort((a, b) => a.localeCompare(b))) {
-    await signAdHoc(libraryPath)
+    await signBinary(libraryPath)
   }
-  await signAdHoc(targetNode)
+  await signBinary(targetNode, { identifier: `${bundleIdentifier}.node` })
 
   await writeFile(path.join(runtimeDir, 'node', 'manifest.json'), `${JSON.stringify({
     stagedAt: new Date().toISOString(),
@@ -357,11 +366,54 @@ async function changeInstallName(binaryPath, oldName, newName) {
   await run('install_name_tool', ['-change', oldName, newName, binaryPath], { stdio: 'ignore' })
 }
 
-async function signAdHoc(binaryPath) {
+function signingLabel() {
+  return isAdHocSigning ? 'ad-hoc' : `identity "${signingIdentity}"`
+}
+
+function codesignArgs(targetPath, { identifier } = {}) {
+  const args = ['--force', '--sign', signingIdentity]
+  if (!isAdHocSigning) {
+    // No secure timestamp: a self-signed identity cannot get one, and it is
+    // only needed for notarization (Developer ID builds).
+    args.push('--timestamp=none')
+  }
+  if (identifier) {
+    args.push('--identifier', identifier)
+  }
+  args.push(targetPath)
+  return args
+}
+
+async function signBinary(binaryPath, options = {}) {
   if (!hasCommand('codesign')) {
     throw new Error('codesign is required to re-sign bundled macOS binaries after load-path rewrites.')
   }
-  await run('codesign', ['--force', '--sign', '-', binaryPath], { stdio: 'ignore' })
+  await run('codesign', codesignArgs(binaryPath, options), { stdio: isAdHocSigning ? 'ignore' : 'inherit' })
+}
+
+async function assertSigningIdentity() {
+  if (isAdHocSigning) {
+    log('DICTRAY_MACOS_SIGN_IDENTITY is unset: signing ad-hoc. macOS will drop the Accessibility grant on every rebuild.')
+    return
+  }
+  if (!hasCommand('codesign') || !hasCommand('security')) {
+    throw new Error('codesign and security are required to sign with DICTRAY_MACOS_SIGN_IDENTITY.')
+  }
+  // Without -v: a self-signed certificate is listed as untrusted but still signs.
+  const { stdout } = await runCapture('security', ['find-identity', '-p', 'codesigning'])
+  if (!stdout.includes(signingIdentity)) {
+    throw new Error(`Code-signing identity "${signingIdentity}" not found in the keychain (security find-identity -p codesigning).`)
+  }
+  log(`Signing with ${signingLabel()}.`)
+}
+
+async function verifyDesignatedRequirement(targetPath) {
+  const { stdout, stderr } = await runCapture('codesign', ['-d', '-r-', targetPath])
+  const requirement = `${stdout}\n${stderr}`.split(/\r?\n/).find((line) => line.includes('designated =>')) || ''
+  log(`${path.basename(targetPath)}: ${requirement.trim() || 'no designated requirement found'}`)
+  if (!isAdHocSigning && (!requirement || requirement.includes('cdhash'))) {
+    throw new Error(`${targetPath} still has a cdhash-based designated requirement; the Accessibility grant would not survive a rebuild.`)
+  }
 }
 
 async function stageDylibDependency({
@@ -408,12 +460,12 @@ async function stageDylibDependency({
 }
 
 async function signFfmpegRuntime(targetFfmpeg, copiedLibraries) {
-  log('Applying ad-hoc signatures to bundled ffmpeg.')
+  log(`Signing bundled ffmpeg (${signingLabel()}).`)
   const libraries = [...copiedLibraries].sort((a, b) => a.localeCompare(b))
   for (const libraryPath of libraries) {
-    await signAdHoc(libraryPath)
+    await signBinary(libraryPath)
   }
-  await signAdHoc(targetFfmpeg)
+  await signBinary(targetFfmpeg)
 }
 
 async function validateFfmpegRuntime(targetFfmpeg) {
@@ -606,34 +658,56 @@ async function maybeCodesign(appPath) {
     return
   }
 
+  const scriptsDir = path.join(appPath, 'Contents', 'Resources', 'runtime', 'app-core', 'scripts')
+  const accessibilityHelper = path.join(scriptsDir, 'DicTray')
+  // Fixed identifiers: the designated requirement is "identifier X and
+  // certificate ...", so X must not change between builds either.
   const executableCandidates = [
-    { path: path.join(appPath, 'Contents', 'MacOS', 'dictray') },
-    { path: path.join(appPath, 'Contents', 'Resources', 'runtime', 'node', 'bin', 'node') },
-    {
-      path: path.join(appPath, 'Contents', 'Resources', 'runtime', 'app-core', 'scripts', 'DicTray'),
-      identifier: `${bundleIdentifier}.accessibility-helper`
-    },
-    { path: path.join(appPath, 'Contents', 'Resources', 'runtime', 'app-core', 'scripts', 'macos-hotkey-hook') },
-    { path: path.join(appPath, 'Contents', 'Resources', 'runtime', 'app-core', 'scripts', 'macos-menu-bar') },
-    { path: path.join(appPath, 'Contents', 'Resources', 'runtime', 'app-core', 'scripts', 'macos-onboarding') },
-    { path: path.join(appPath, 'Contents', 'Resources', 'runtime', 'app-core', 'scripts', 'macos-voice-overlay') },
-    { path: path.join(appPath, 'Contents', 'Resources', 'runtime', 'app-core', 'scripts', 'macos-ui-automation') }
+    { path: path.join(appPath, 'Contents', 'Resources', 'runtime', 'node', 'bin', 'node'), identifier: `${bundleIdentifier}.node` },
+    { path: accessibilityHelper, identifier: `${bundleIdentifier}.accessibility-helper` },
+    { path: path.join(scriptsDir, 'macos-hotkey-hook'), identifier: `${bundleIdentifier}.hotkey-hook` },
+    { path: path.join(scriptsDir, 'macos-menu-bar'), identifier: `${bundleIdentifier}.menu-bar` },
+    { path: path.join(scriptsDir, 'macos-onboarding'), identifier: `${bundleIdentifier}.onboarding` },
+    { path: path.join(scriptsDir, 'macos-voice-overlay'), identifier: `${bundleIdentifier}.voice-overlay` },
+    { path: path.join(scriptsDir, 'macos-ui-automation'), identifier: `${bundleIdentifier}.ui-automation` }
   ]
 
-  log('Applying ad-hoc signatures to app executables.')
+  log(`Signing app executables (${signingLabel()}).`)
   for (const entry of executableCandidates) {
-    const candidate = entry.path
-    if (!await pathExists(candidate)) {
+    if (!await pathExists(entry.path)) {
       continue
     }
-    const args = ['--force', '--sign', '-']
-    if (entry.identifier) {
-      args.push('--identifier', entry.identifier)
-    }
-    args.push(candidate)
-    await run('codesign', args, { stdio: 'ignore' }).catch((error) => {
-      log(`Ad-hoc codesign skipped for ${path.basename(candidate)}: ${error?.message || error}`)
+    await signBinary(entry.path, { identifier: entry.identifier }).catch((error) => {
+      // A stable identity is the whole point: fail rather than ship a build
+      // that would silently lose the Accessibility grant.
+      if (!isAdHocSigning) {
+        throw error
+      }
+      log(`Ad-hoc codesign skipped for ${path.basename(entry.path)}: ${error?.message || error}`)
     })
+  }
+
+  // The bundle last: its signature seals everything signed above, and covers
+  // the Contents/MacOS/dictray launcher as the main executable.
+  log(`Signing ${appName}.app (${signingLabel()}).`)
+  await signBinary(appPath, { identifier: bundleIdentifier }).catch((error) => {
+    if (!isAdHocSigning) {
+      throw error
+    }
+    log(`Ad-hoc codesign skipped for ${appName}.app: ${error?.message || error}`)
+  })
+
+  if (!isAdHocSigning) {
+    await run('codesign', ['--verify', '--verbose=2', appPath])
+  }
+  for (const target of [appPath, accessibilityHelper]) {
+    if (await pathExists(target)) {
+      await verifyDesignatedRequirement(target).catch((error) => {
+        if (!isAdHocSigning) {
+          throw error
+        }
+      })
+    }
   }
 }
 
@@ -691,6 +765,7 @@ async function main() {
     return
   }
 
+  await assertSigningIdentity()
   const version = await readPackageVersion()
   const outputDir = path.join(distRoot, packageName)
   await mkdir(distRoot, { recursive: true })
