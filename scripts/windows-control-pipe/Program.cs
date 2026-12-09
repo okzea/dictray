@@ -6,7 +6,7 @@
 // remote clients rejected) and relays raw lines to the tray over stdio. It knows
 // nothing about the control protocol itself; src/control-protocol.mjs does.
 //
-//   WindowsControlPipe.exe <pipe name>     e.g. \\.\pipe\dictray-control-sebastien
+//   WindowsControlPipe.exe <pipe name>     e.g. \\.\pipe\dictray-control-alice
 //
 // stdout, one JSON object per line:
 //   {"type":"listening","pipe":"\\.\pipe\..."}

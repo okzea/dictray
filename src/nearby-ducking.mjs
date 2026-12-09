@@ -1,13 +1,21 @@
 import crypto from 'node:crypto'
 import dgram from 'node:dgram'
+import http from 'node:http'
 import os from 'node:os'
+import { defaultScanAddresses, openMessageStream, postMessage, readJsonBody, scanTargets } from './nearby-link.mjs'
 
 const PROTOCOL = 'dictray.nearby-ducking'
+export const PAIRING_NO_OFFER_WARNING_MS = 8000
 const VERSION = 1
 const BROADCAST_HOST = '255.255.255.255'
 // Signed messages older or newer than this are dropped, and each one is
 // accepted once; generous, since peer clocks are only roughly in sync.
 const MAX_MESSAGE_AGE_MS = 5 * 60 * 1000
+export const PAIRING_TTL_MS = 5 * 60 * 1000
+// How long a lone device waits between scans for a paired peer.
+const LINK_BACKOFF_MS = [5000, 30000, 120000]
+const MAX_LINK_STREAMS = 8
+const LINK_STREAM_PING_MS = 15000
 
 // 255.255.255.255 leaves through one interface only on multi-homed Windows
 // machines, and macOS does not loop it back locally; each IPv4 interface's
@@ -110,6 +118,12 @@ function normalizeConfig(config = {}) {
     broadcastHosts: Array.isArray(config?.broadcastHosts) && config.broadcastHosts.length
       ? config.broadcastHosts.map((host) => String(host || '').trim()).filter(Boolean)
       : defaultBroadcastHosts(),
+    // TCP: the same port number. Only listened on while hosting a pairing code
+    // or when acceptLinks is set, since on macOS listening asks the user.
+    tcpPort: normalizePort(config?.tcpPort ?? config?.port),
+    acceptLinks: config?.acceptLinks === true,
+    linkScan: config?.linkScan !== false,
+    scanTargets: Array.isArray(config?.scanTargets) ? config.scanTargets.map(String) : null,
     deviceId: String(config?.deviceId || '').trim() || randomId(),
     deviceName: String(config?.deviceName || os.hostname() || 'DicTray').trim() || 'DicTray'
   }
@@ -145,6 +159,17 @@ export class NearbyDuckingService {
     this.seenMessages = new Map()
     this.pairingOffers = new Map()
     this.started = false
+    // TCP: our listener and the peers streaming from it; our own outbound
+    // link to a peer, and the scan that finds one.
+    this.server = null
+    this.serverStarting = null
+    this.streams = new Set()
+    this.link = null
+    this.linking = false
+    this.linkTimer = null
+    this.linkBackoff = 0
+    this.lastPeerTarget = ''
+    this.lastInferencePort = 0
   }
 
   reportPairingEvent(type, payload = {}) {
@@ -199,21 +224,260 @@ export class NearbyDuckingService {
         finish()
       })
     })
+    if (this.config.acceptLinks) {
+      await this.startServer()
+    }
+    this.scheduleLink(0)
   }
 
   async dispose() {
+    this.started = false
     this.stopHeartbeat()
     this.clearHostPairing()
     this.clearJoinPairing()
+    this.stopLink()
+    await this.stopServer()
     const socket = this.socket
     this.socket = null
-    this.started = false
     if (!socket) {
       return
     }
     await new Promise((resolve) => {
       socket.close(() => resolve())
     }).catch(() => null)
+  }
+
+  // Lets paired devices link to this one over TCP even when not pairing.
+  async setAcceptLinks(value) {
+    this.config.acceptLinks = Boolean(value)
+    if (!this.started) {
+      return
+    }
+    if (this.config.acceptLinks) {
+      await this.startServer()
+    } else if (!this.pendingHostPairing) {
+      await this.stopServer()
+    }
+  }
+
+  async startServer() {
+    if (this.server) {
+      return
+    }
+    if (this.serverStarting) {
+      return this.serverStarting
+    }
+    const server = http.createServer((request, response) => {
+      void this.handleHttp(request, response).catch((error) => {
+        this.logger(`[dictray] Nearby link request failed: ${error?.message || error}`)
+        if (!response.headersSent) {
+          response.writeHead(500).end()
+        }
+      })
+    })
+    server.headersTimeout = 5000
+    server.requestTimeout = 10000
+    this.serverStarting = new Promise((resolve) => {
+      server.once('error', (error) => {
+        this.logger(`[dictray] Nearby link listener failed on TCP ${this.config.tcpPort}: ${error?.message || error}`)
+        this.serverStarting = null
+        resolve()
+      })
+      server.listen(this.config.tcpPort, '0.0.0.0', () => {
+        this.server = server
+        this.serverStarting = null
+        resolve()
+      })
+    })
+    return this.serverStarting
+  }
+
+  async stopServer() {
+    await this.serverStarting
+    const server = this.server
+    this.server = null
+    for (const stream of this.streams) {
+      stream.end()
+    }
+    this.streams.clear()
+    if (server) {
+      await new Promise((resolve) => server.close(() => resolve()))
+    }
+  }
+
+  async handleHttp(request, response) {
+    if (request.method !== 'POST' || !['/nearby', '/nearby/events'].includes(request.url)) {
+      response.writeHead(404).end()
+      return
+    }
+    let message = null
+    try {
+      message = await readJsonBody(request)
+    } catch (error) {
+      response.writeHead(error?.statusCode || 400).end()
+      return
+    }
+    const remote = { address: String(request.socket?.remoteAddress || '').replace(/^::ffff:/, '') }
+    const type = String(message?.type || '')
+
+    if (request.url === '/nearby/events') {
+      if (type !== 'subscribe' || !this.isValidMessage(message)) {
+        response.writeHead(401).end()
+        return
+      }
+      if (this.streams.size >= MAX_LINK_STREAMS) {
+        response.writeHead(503).end()
+        return
+      }
+      response.writeHead(200, { 'content-type': 'application/x-ndjson', 'cache-control': 'no-store' })
+      response.write(`${JSON.stringify(this.signedMessage('presence', { inferencePort: this.lastInferencePort }))}\n`)
+      const ping = setInterval(() => response.write('\n'), LINK_STREAM_PING_MS)
+      ping.unref?.()
+      this.streams.add(response)
+      this.stopLink()
+      this.logger(`[dictray] ${message.deviceName || remote.address} linked to this device.`)
+      response.on('close', () => {
+        clearInterval(ping)
+        this.streams.delete(response)
+        this.logger(`[dictray] ${message.deviceName || remote.address} unlinked.`)
+        this.scheduleLink(LINK_BACKOFF_MS[0])
+      })
+      return
+    }
+
+    let reply = null
+    if (this.isPairingMessage(message)) {
+      if (type === 'pair-seek') {
+        reply = this.currentPairingOffer()
+      } else if (type === 'pair-request') {
+        reply = await this.handlePairingRequest(message, remote)
+      }
+    } else if (this.isValidMessage(message)) {
+      if (type === 'hello') {
+        reply = this.signedMessage('presence', { inferencePort: this.lastInferencePort })
+      } else {
+        await this.handleParsedMessage(message, remote, { validated: true })
+      }
+    }
+    if (!reply) {
+      response.writeHead(204).end()
+      return
+    }
+    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(reply))
+  }
+
+  signedMessage(type, extra = {}) {
+    const message = {
+      protocol: PROTOCOL,
+      version: VERSION,
+      type,
+      eventId: randomId(),
+      deviceId: this.config.deviceId,
+      deviceName: this.config.deviceName,
+      ts: nowMs(),
+      level: 0,
+      ...extra
+    }
+    message.signature = signMessage(message, this.config.sharedSecret)
+    return message
+  }
+
+  scanList() {
+    const targets = this.config.scanTargets
+      || defaultScanAddresses().map((address) => `${address}:${this.config.tcpPort}`)
+    return this.lastPeerTarget
+      ? [this.lastPeerTarget, ...targets.filter((target) => target !== this.lastPeerTarget)]
+      : targets
+  }
+
+  scheduleLink(delayMs) {
+    clearTimeout(this.linkTimer)
+    this.linkTimer = null
+    if (!this.started || !this.config.linkScan || !this.config.sharedSecret || this.link) {
+      return
+    }
+    this.linkTimer = setTimeout(() => {
+      this.linkTimer = null
+      void this.maintainLink().catch((error) => {
+        this.logger(`[dictray] Nearby link scan failed: ${error?.message || error}`)
+      })
+    }, delayMs)
+    this.linkTimer.unref?.()
+  }
+
+  // Finds a paired peer by asking around over TCP, then keeps a stream open to
+  // it. All outbound, so it works where inbound LAN traffic is blocked.
+  async maintainLink() {
+    if (this.link || this.linking || !this.started || !this.config.sharedSecret) {
+      return
+    }
+    if (this.streams.size) {
+      // A peer already streams from us: the link exists.
+      this.scheduleLink(LINK_BACKOFF_MS.at(-1))
+      return
+    }
+    this.linking = true
+    let found = false
+    try {
+      found = await scanTargets(this.scanList(), async (target) => {
+        if (this.link || !this.started) {
+          return true
+        }
+        const reply = await postMessage(target, '/nearby', this.signedMessage('hello'))
+        if (reply?.type !== 'presence' || !this.isValidMessage(reply)) {
+          return false
+        }
+        const address = target.slice(0, target.lastIndexOf(':'))
+        this.lastPeerTarget = target
+        this.openLink(target)
+        await this.handleParsedMessage(reply, { address }, { validated: true })
+        return true
+      })
+    } finally {
+      this.linking = false
+    }
+    if (found) {
+      this.linkBackoff = 0
+      return
+    }
+    this.scheduleLink(LINK_BACKOFF_MS[Math.min(this.linkBackoff, LINK_BACKOFF_MS.length - 1)])
+    this.linkBackoff += 1
+  }
+
+  openLink(target) {
+    if (this.link) {
+      return
+    }
+    const address = target.slice(0, target.lastIndexOf(':'))
+    const link = { target, handle: null }
+    this.link = link
+    link.handle = openMessageStream(target, '/nearby/events', this.signedMessage('subscribe'), {
+      onMessage: (message) => {
+        void this.handleParsedMessage(message, { address }).catch((error) => {
+          this.logger(`[dictray] Nearby link message failed: ${error?.message || error}`)
+        })
+      },
+      onClose: (reason) => {
+        if (this.link === link) {
+          this.link = null
+          this.logger(`[dictray] Nearby link to ${address} closed (${reason}).`)
+          this.scheduleLink(2000)
+        }
+      }
+    })
+    this.logger(`[dictray] Nearby link open to ${address}.`)
+  }
+
+  stopLink() {
+    clearTimeout(this.linkTimer)
+    this.linkTimer = null
+    const link = this.link
+    this.link = null
+    link?.handle?.close()
+  }
+
+  isLinked() {
+    return Boolean(this.link || this.streams.size)
   }
 
   sendStart(level = this.getDuckingLevel()) {
@@ -244,29 +508,20 @@ export class NearbyDuckingService {
 
   // Tells paired devices what this one offers (today: a shared speech model).
   sendPresence({ inferencePort } = {}) {
+    this.lastInferencePort = Number(inferencePort) || 0
     if (!this.socket || !this.config.enabled || !this.config.sharedSecret) {
       return
     }
-    const message = {
-      protocol: PROTOCOL,
-      version: VERSION,
-      type: 'presence',
-      eventId: randomId(),
-      deviceId: this.config.deviceId,
-      deviceName: this.config.deviceName,
-      ts: nowMs(),
-      level: 0,
-      inferencePort: Number(inferencePort) || 0
-    }
-    message.signature = signMessage(message, this.config.sharedSecret)
-    this.sendRaw(message)
+    this.sendRaw(this.signedMessage('presence', { inferencePort: this.lastInferencePort }))
   }
 
-  beginPairingHost({ ttlMs = 120000 } = {}) {
+  beginPairingHost({ ttlMs = PAIRING_TTL_MS } = {}) {
     if (!this.socket) {
       throw new Error('Nearby ducking is not listening yet.')
     }
     this.clearHostPairing()
+    // Joiners that cannot hear broadcasts ask over TCP.
+    void this.startServer()
     const ecdh = crypto.createECDH('prime256v1')
     ecdh.generateKeys()
     const code = randomPairingCode()
@@ -275,7 +530,7 @@ export class NearbyDuckingService {
       pairingId: randomId(),
       ecdh,
       publicKey: ecdh.getPublicKey('base64'),
-      expiresAt: nowMs() + Math.max(30000, Number(ttlMs) || 120000),
+      expiresAt: nowMs() + Math.max(30000, Number(ttlMs) || PAIRING_TTL_MS),
       broadcastTimer: null,
       expiryTimer: null
     }
@@ -284,7 +539,7 @@ export class NearbyDuckingService {
     }, 1000)
     pairing.expiryTimer = setTimeout(() => {
       this.clearHostPairing()
-    }, Math.max(30000, Number(ttlMs) || 120000))
+    }, Math.max(30000, Number(ttlMs) || PAIRING_TTL_MS))
     this.pendingHostPairing = pairing
     this.broadcastPairingOffer()
     this.reportPairingEvent('host-started', {
@@ -297,7 +552,7 @@ export class NearbyDuckingService {
     }
   }
 
-  async joinPairingCode(code, { timeoutMs = 120000 } = {}) {
+  async joinPairingCode(code, { timeoutMs = PAIRING_TTL_MS } = {}) {
     if (!this.socket) {
       throw new Error('Nearby ducking is not listening yet.')
     }
@@ -319,16 +574,67 @@ export class NearbyDuckingService {
         resolve,
         reject,
         retryTimer: setInterval(() => {
+          this.sendPairSeek()
           this.sendPairRequestsForKnownOffers()
         }, 1000),
+        // Silence this long almost always means the network drops packets
+        // from the other device (a firewall); the join keeps waiting.
+        noOfferTimer: setTimeout(() => {
+          if (!pairing.offerSeen) {
+            this.reportPairingEvent('no-offers')
+          }
+        }, PAIRING_NO_OFFER_WARNING_MS),
         expiryTimer: setTimeout(() => {
           this.clearJoinPairing()
           this.reportPairingEvent('join-timeout')
           reject(new Error('Nearby ducking pairing timed out. Start pairing on the other device and try again.'))
-        }, Math.max(30000, Number(timeoutMs) || 120000))
+        }, Math.max(30000, Number(timeoutMs) || PAIRING_TTL_MS))
       }
       this.pendingJoinPairing = pairing
+      this.sendPairSeek()
       this.sendPairRequestsForKnownOffers()
+      void this.scanForPairingOffers(pairing)
+    })
+  }
+
+  // Asks every LAN address over TCP for an offer, again every few seconds
+  // until one answers, so pairing works where broadcasts never arrive.
+  async scanForPairingOffers(pairing) {
+    while (this.pendingJoinPairing === pairing) {
+      const seek = {
+        protocol: PROTOCOL,
+        version: VERSION,
+        type: 'pair-seek',
+        deviceId: this.config.deviceId,
+        deviceName: this.config.deviceName,
+        ts: nowMs()
+      }
+      await scanTargets(this.scanList(), async (target) => {
+        if (this.pendingJoinPairing !== pairing) {
+          return true
+        }
+        const offer = await postMessage(target, '/nearby', seek)
+        if (offer?.type !== 'pair-offer' || !this.isPairingMessage(offer)) {
+          return false
+        }
+        this.handlePairingOffer(offer, { address: target.slice(0, target.lastIndexOf(':')) }, target)
+        return false
+      })
+      await new Promise((resolve) => setTimeout(resolve, 3000).unref?.())
+    }
+  }
+
+  // The joiner speaks first: macOS only asks for Local Network access when an
+  // app sends, and until it is granted the host's offers never arrive. A host
+  // that hears a seek also answers with its offer right away.
+  sendPairSeek() {
+    this.sendRaw({
+      protocol: PROTOCOL,
+      version: VERSION,
+      type: 'pair-seek',
+      deviceId: this.config.deviceId,
+      deviceName: this.config.deviceName,
+      ts: nowMs()
     })
   }
 
@@ -341,6 +647,14 @@ export class NearbyDuckingService {
     if (pairing?.expiryTimer) {
       clearTimeout(pairing.expiryTimer)
     }
+    if (pairing && !this.config.acceptLinks && this.started) {
+      // Let the in-flight accept go out first.
+      setTimeout(() => {
+        if (!this.pendingHostPairing && !this.config.acceptLinks) {
+          void this.stopServer()
+        }
+      }, 2000).unref?.()
+    }
   }
 
   clearJoinPairing() {
@@ -351,6 +665,9 @@ export class NearbyDuckingService {
     }
     if (pairing?.expiryTimer) {
       clearTimeout(pairing.expiryTimer)
+    }
+    if (pairing?.noOfferTimer) {
+      clearTimeout(pairing.noOfferTimer)
     }
   }
 
@@ -391,13 +708,12 @@ export class NearbyDuckingService {
     this.broadcast(buffer)
   }
 
-  broadcastPairingOffer() {
+  currentPairingOffer() {
     const pairing = this.pendingHostPairing
-    if (!pairing || !this.socket || pairing.expiresAt <= nowMs()) {
-      this.clearHostPairing()
-      return
+    if (!pairing || pairing.expiresAt <= nowMs()) {
+      return null
     }
-    this.sendRaw({
+    return {
       protocol: PROTOCOL,
       version: VERSION,
       type: 'pair-offer',
@@ -407,10 +723,23 @@ export class NearbyDuckingService {
       publicKey: pairing.publicKey,
       expiresAt: pairing.expiresAt,
       ts: nowMs()
-    })
+    }
+  }
+
+  broadcastPairingOffer() {
+    const offer = this.currentPairingOffer()
+    if (!offer || !this.socket) {
+      this.clearHostPairing()
+      return
+    }
+    this.sendRaw(offer)
   }
 
   broadcast(buffer) {
+    // Peers linked over TCP get everything the LAN gets.
+    for (const stream of this.streams) {
+      stream.write(`${buffer.toString('utf8')}\n`)
+    }
     for (const host of this.config.broadcastHosts) {
       this.socket.send(buffer, 0, buffer.length, this.config.port, host, (error) => {
         if (error) {
@@ -439,8 +768,14 @@ export class NearbyDuckingService {
     } catch {
       return
     }
+    await this.handleParsedMessage(message, remote)
+  }
 
-    if (!this.isValidMessage(message)) {
+  async handleParsedMessage(message, remote, { validated = false } = {}) {
+    if (!this.config.enabled || !this.config.receiveEvents) {
+      return
+    }
+    if (!validated && !this.isValidMessage(message)) {
       if (this.isPairingMessage(message)) {
         await this.handlePairingMessage(message, remote)
       }
@@ -530,18 +865,24 @@ export class NearbyDuckingService {
   // the socket, so a resend of the pairing accept still goes out.
   adoptSharedSecret(sharedSecret) {
     this.config.sharedSecret = String(sharedSecret || '').trim()
+    this.stopLink()
+    this.linkBackoff = 0
+    this.scheduleLink(0)
   }
 
   isPairingMessage(message) {
     const type = String(message?.type || '').trim()
     return message?.protocol === PROTOCOL
       && message?.version === VERSION
-      && ['pair-offer', 'pair-request', 'pair-accept'].includes(type)
+      && ['pair-seek', 'pair-offer', 'pair-request', 'pair-accept'].includes(type)
       && String(message.deviceId || '').trim() !== this.config.deviceId
   }
 
   async handlePairingMessage(message, remote) {
     switch (String(message?.type || '').trim()) {
+      case 'pair-seek':
+        this.broadcastPairingOffer()
+        return
       case 'pair-offer':
         this.handlePairingOffer(message, remote)
         return
@@ -556,7 +897,7 @@ export class NearbyDuckingService {
     }
   }
 
-  handlePairingOffer(message, remote) {
+  handlePairingOffer(message, remote, tcpTarget = '') {
     const pairingId = String(message?.pairingId || '').trim()
     const deviceId = String(message?.deviceId || '').trim()
     const publicKey = String(message?.publicKey || '').trim()
@@ -570,8 +911,12 @@ export class NearbyDuckingService {
       deviceName: String(message?.deviceName || '').trim(),
       publicKey,
       expiresAt,
-      address: String(remote?.address || '').trim()
+      address: String(remote?.address || '').trim(),
+      tcpTarget: tcpTarget || this.pairingOffers.get(pairingId)?.tcpTarget || ''
     })
+    if (this.pendingJoinPairing) {
+      this.pendingJoinPairing.offerSeen = true
+    }
     this.reportPairingEvent('offer-received', {
       pairingId,
       peerDeviceId: deviceId,
@@ -599,7 +944,7 @@ export class NearbyDuckingService {
         hostPublicKey: offer.publicKey,
         joinPublicKey: pairing.publicKey
       })
-      this.sendRaw({
+      const request = {
         protocol: PROTOCOL,
         version: VERSION,
         type: 'pair-request',
@@ -609,7 +954,23 @@ export class NearbyDuckingService {
         publicKey: pairing.publicKey,
         proof,
         ts: nowMs()
-      })
+      }
+      this.sendRaw(request)
+      if (offer.tcpTarget && !offer.requestInFlight) {
+        // The accept comes back on our own connection: no inbound needed.
+        offer.requestInFlight = true
+        const target = offer.tcpTarget
+        void postMessage(target, '/nearby', request, { timeoutMs: 3000 }).then((reply) => {
+          offer.requestInFlight = false
+          if (reply?.type === 'pair-accept' && this.isPairingMessage(reply)) {
+            this.lastPeerTarget = target
+            return this.handlePairingAccept(reply)
+          }
+          return null
+        }).catch((error) => {
+          this.logger(`[dictray] Nearby pairing over TCP failed: ${error?.message || error}`)
+        })
+      }
       this.reportPairingEvent('request-sent', {
         pairingId: offer.pairingId,
         peerDeviceId: offer.deviceId,
@@ -630,10 +991,10 @@ export class NearbyDuckingService {
       && completed.joinDeviceId === joinDeviceId
       && completed.joinPublicKey === joinPublicKey) {
       this.sendRaw(completed.acceptMessage)
-      return
+      return completed.acceptMessage
     }
     if (!pairing || pairing.expiresAt <= nowMs() || pairingId !== pairing.pairingId || !joinDeviceId || !joinPublicKey) {
-      return
+      return null
     }
 
     this.reportPairingEvent('request-received', {
@@ -655,7 +1016,7 @@ export class NearbyDuckingService {
         peerDeviceId: joinDeviceId,
         reason: 'code_mismatch'
       })
-      return
+      return null
     }
 
     const sharedSecret = derivePairingSecret(pairing.ecdh, joinPublicKey)
@@ -701,6 +1062,7 @@ export class NearbyDuckingService {
       peerDeviceId: joinDeviceId,
       peerDeviceName: String(message?.deviceName || '').trim()
     })
+    return acceptMessage
   }
 
   async handlePairingAccept(message) {

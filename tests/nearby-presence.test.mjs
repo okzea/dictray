@@ -17,7 +17,7 @@ async function waitFor(check, timeoutMs = 5000) {
 
 function service(name, secret, onRemotePresence = async () => {}) {
   return new NearbyDuckingService({
-    config: { enabled: true, port: PORT, deviceName: name, sharedSecret: secret },
+    config: { enabled: true, port: PORT, deviceName: name, sharedSecret: secret, scanTargets: [] },
     getDuckingLevel: () => 0.3,
     onRemotePresence,
     logger: () => {}
@@ -52,7 +52,7 @@ test('paired devices hear signed presence with the inference port; strangers do 
 test('pairing completes on both sides even when the host accept is lost', async () => {
   const results = {}
   const make = (name) => new NearbyDuckingService({
-    config: { enabled: true, port: PORT, deviceName: name },
+    config: { enabled: true, port: PORT, deviceName: name, scanTargets: [] },
     getDuckingLevel: () => 0.3,
     onPairingComplete: async (result) => {
       results[name] = result.sharedSecret
@@ -107,5 +107,46 @@ test('a replayed presence message is handled only once', async () => {
   } finally {
     await host.dispose()
     await peer.dispose()
+  }
+})
+
+test('a joiner announces itself first, so the host offers at once', async () => {
+  const host = service('pc', '')
+  const joiner = service('mac', '')
+  await host.start()
+  await joiner.start()
+  const sent = []
+  const sendRaw = joiner.sendRaw.bind(joiner)
+  joiner.sendRaw = (message) => {
+    sent.push(message.type)
+    sendRaw(message)
+  }
+  try {
+    const { code } = host.beginPairingHost()
+    await joiner.joinPairingCode(code, { timeoutMs: 30000 })
+    assert.equal(sent[0], 'pair-seek', 'the joiner sends before it has heard any offer')
+  } finally {
+    await host.dispose()
+    await joiner.dispose()
+  }
+})
+
+test('a joiner that hears no offer warns', async () => {
+  const events = []
+  const make = (name) => new NearbyDuckingService({
+    config: { enabled: true, port: PORT, deviceName: name, scanTargets: [] },
+    getDuckingLevel: () => 0.3,
+    onPairingEvent: async (event) => events.push(`${name}:${event.type}`),
+    logger: () => {}
+  })
+  const joiner = make('mac')
+  await joiner.start()
+  try {
+    // Cleared below without settling; nothing awaits it.
+    void joiner.joinPairingCode('ABC-DEF', { timeoutMs: 30000 }).catch(() => null)
+    assert.ok(await waitFor(() => events.includes('mac:no-offers'), 12000), 'no warning without a host')
+    joiner.clearJoinPairing()
+  } finally {
+    await joiner.dispose()
   }
 })

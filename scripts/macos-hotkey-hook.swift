@@ -328,8 +328,10 @@ func compact(_ value: String) -> String {
     .joined(separator: " ")
 }
 
+// The tray sets DICTRAY_AX_PROMPT=0 once it has asked: helpers it respawns
+// (the 30 s Accessibility retry) must not raise the system prompt again.
 func accessibilityTrusted(prompt: Bool = false) -> Bool {
-  if !prompt {
+  if !prompt || ProcessInfo.processInfo.environment["DICTRAY_AX_PROMPT"] == "0" {
     return AXIsProcessTrusted()
   }
   let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
