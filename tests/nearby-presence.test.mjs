@@ -4,6 +4,17 @@ import { NearbyDuckingService } from '../src/nearby-ducking.mjs'
 
 const PORT = 47391
 
+// Wait for a condition instead of a fixed delay: UDP delivery on a busy
+// machine (or macOS directed broadcasts) can take well over 300 ms.
+async function waitFor(check, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs
+  while (!check()) {
+    if (Date.now() > deadline) return false
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+  return true
+}
+
 function service(name, secret, onRemotePresence = async () => {}) {
   return new NearbyDuckingService({
     config: { enabled: true, port: PORT, deviceName: name, sharedSecret: secret },
@@ -24,8 +35,9 @@ test('paired devices hear signed presence with the inference port; strangers do 
   await other.start()
   try {
     host.sendPresence({ inferencePort: 47322 })
+    assert.ok(await waitFor(() => heard.length >= 1), 'peer never heard the presence')
+    // Give the stranger the same chance to (wrongly) hear it.
     await new Promise((resolve) => setTimeout(resolve, 300))
-    assert.ok(heard.length >= 1)
     assert.equal(heard[0].inferencePort, 47322)
     assert.equal(heard[0].deviceName, 'pc')
     assert.ok(heard[0].address)
@@ -87,12 +99,10 @@ test('a replayed presence message is handled only once', async () => {
       sendRaw(message)
     }
     host.sendPresence({ inferencePort: 47322 })
-    await new Promise((resolve) => setTimeout(resolve, 200))
-    const first = heard.length
-    assert.ok(first >= 1)
+    assert.ok(await waitFor(() => heard.length >= 1), 'peer never heard the presence')
     sendRaw(captured[0])
     sendRaw(captured[0])
-    await new Promise((resolve) => setTimeout(resolve, 200))
+    await new Promise((resolve) => setTimeout(resolve, 300))
     assert.equal(heard.length, 1)
   } finally {
     await host.dispose()
