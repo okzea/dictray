@@ -191,6 +191,8 @@ function plist(version) {
   <string>DicTray uses System Events to paste dictation into the focused app.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>DicTray records microphone audio for local speech-to-text dictation.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>DicTray records system audio to transcribe the other side of your calls, on this Mac.</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>DicTray uses your local network to pair nearby devices for LAN-only ducking.</string>
   <key>NSHighResolutionCapable</key>
@@ -700,6 +702,10 @@ async function compileSwiftHelpers(appCoreDir, version) {
     {
       source: path.join(rootDir, 'scripts', 'macos-ui-automation.swift'),
       output: path.join(scriptsDir, 'macos-ui-automation')
+    },
+    {
+      source: path.join(rootDir, 'scripts', 'macos-system-audio-tap.swift'),
+      output: path.join(scriptsDir, 'macos-system-audio-tap')
     }
   ]
 
