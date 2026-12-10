@@ -10,9 +10,14 @@
 // host time and gaps filled with silence: the file follows the wall clock and
 // lines up with a microphone track recorded over the same span.
 //
-// Usage: macos-system-audio-tap --out <file.wav> [--seconds <n>]
+// Usage:
+//   macos-system-audio-tap --out <file.wav> [--seconds <n>]
+//   macos-system-audio-tap --out-dir <dir> --segment-seconds <n> [--prefix <name>]
+// The second form rotates <dir>/<prefix>-000000.wav, -000001.wav, ... every
+// <n> seconds of audio, so a caller can transcribe a call while it runs.
 // Stops on SIGINT, SIGTERM, stdin EOF or after --seconds.
-// Emits one JSON object per line on stdout: ready, level, stopped, error.
+// Emits one JSON object per line on stdout: ready, level, segment, stopped,
+// error.
 
 import AVFoundation
 import CoreAudio
@@ -39,6 +44,9 @@ let silenceRms = 1e-6
 // MARK: - Arguments
 
 var outPath = ""
+var outDir = ""
+var segmentPrefix = "system"
+var segmentSeconds: Double = 0
 var maxSeconds: Double = 0
 var argIndex = 1
 let args = CommandLine.arguments
@@ -47,6 +55,15 @@ while argIndex < args.count {
   case "--out":
     argIndex += 1
     outPath = argIndex < args.count ? args[argIndex] : ""
+  case "--out-dir":
+    argIndex += 1
+    outDir = argIndex < args.count ? args[argIndex] : ""
+  case "--segment-seconds":
+    argIndex += 1
+    segmentSeconds = argIndex < args.count ? Double(args[argIndex]) ?? 0 : 0
+  case "--prefix":
+    argIndex += 1
+    segmentPrefix = argIndex < args.count ? args[argIndex] : segmentPrefix
   case "--seconds":
     argIndex += 1
     maxSeconds = argIndex < args.count ? Double(args[argIndex]) ?? 0 : 0
@@ -55,7 +72,12 @@ while argIndex < args.count {
   }
   argIndex += 1
 }
-if outPath.isEmpty { fail("Missing --out <file.wav>") }
+if outPath.isEmpty == outDir.isEmpty { fail("Pass either --out <file.wav> or --out-dir <dir>") }
+if !outDir.isEmpty && segmentSeconds <= 0 { fail("--out-dir needs --segment-seconds <n>") }
+
+func segmentPath(_ index: Int) -> String {
+  (outDir as NSString).appendingPathComponent(String(format: "%@-%06d.wav", segmentPrefix, index))
+}
 
 // MARK: - Streaming WAV writer (header patched on close)
 
@@ -167,7 +189,13 @@ final class TapSession {
   private var startNanos: UInt64 = 0
   private var paddedFrames = 0
 
-  func start(outPath: String) {
+  // Segment rotation, touched only on writeQueue. segmentFrames 0 = one file.
+  private var segmentFrames = 0
+  private var segmentIndex = 0
+  private var segmentStartFrame = 0
+  private var totalBytes = 0
+
+  func start() {
     // Excludes only this helper. DicTray's chimes come from separate afplay
     // processes and are recorded; they carry no speech to transcribe.
     let exclude = ownProcessObject()
@@ -203,10 +231,11 @@ final class TapSession {
     status = AudioHardwareCreateAggregateDevice(aggregate as CFDictionary, &aggregateID)
     if status != noErr { fail("AudioHardwareCreateAggregateDevice failed", status: status) }
 
-    do {
-      writer = try WavWriter(path: outPath, sampleRate: UInt32(format.mSampleRate))
-    } catch {
-      fail(error.localizedDescription)
+    if outDir.isEmpty {
+      openWriter(path: outPath)
+    } else {
+      segmentFrames = Int(segmentSeconds * format.mSampleRate)
+      openWriter(path: segmentPath(0))
     }
 
     let channels = Int(format.mChannelsPerFrame)
@@ -299,6 +328,37 @@ final class TapSession {
     write(mono)
   }
 
+  private func openWriter(path: String) {
+    do {
+      writer = try WavWriter(path: path, sampleRate: UInt32(format.mSampleRate))
+    } catch {
+      fail(error.localizedDescription)
+    }
+  }
+
+  // Closes the current segment and reports it; the next one opens at once so
+  // the files tile the timeline with no gap.
+  private func closeSegment(openNext: Bool) {
+    guard let writer else { return }
+    writer.close()
+    totalBytes += Int(writer.dataBytes)
+    self.writer = nil
+    if segmentFrames > 0 {
+      emit([
+        "type": "segment",
+        "index": segmentIndex,
+        "path": segmentPath(segmentIndex),
+        "startSeconds": Double(segmentStartFrame) / format.mSampleRate,
+        "seconds": Double(totalFrames - segmentStartFrame) / format.mSampleRate
+      ])
+      if openNext {
+        segmentIndex += 1
+        segmentStartFrame = totalFrames
+        openWriter(path: segmentPath(segmentIndex))
+      }
+    }
+  }
+
   private func write(_ mono: [Float]) {
     var pcm = [Int16](repeating: 0, count: mono.count)
     for (i, sample) in mono.enumerated() {
@@ -306,9 +366,17 @@ final class TapSession {
       pcm[i] = Int16(clipped * Float(Int16.max))
       windowSumSquares += Double(sample * sample)
     }
-    writer?.append(pcm)
+    // Split at segment boundaries so every segment has exactly segmentFrames.
+    var offset = 0
+    while offset < pcm.count {
+      let room = segmentFrames > 0 ? segmentFrames - (totalFrames - segmentStartFrame) : pcm.count
+      let count = min(room, pcm.count - offset)
+      writer?.append(Array(pcm[offset..<(offset + count)]))
+      offset += count
+      totalFrames += count
+      if segmentFrames > 0 && count == room { closeSegment(openNext: true) }
+    }
     windowFrames += mono.count
-    totalFrames += mono.count
     if windowFrames >= Int(format.mSampleRate) { flushLevelWindow() }
   }
 
@@ -334,11 +402,11 @@ final class TapSession {
       pad(to: wallFrames)
       // The last partial second counts too, or a short recording reads as silent.
       flushLevelWindow()
-      writer?.close()
+      closeSegment(openNext: false)
       emit([
         "type": "stopped",
         "seconds": Double(totalFrames) / max(format.mSampleRate, 1),
-        "bytes": Int(writer?.dataBytes ?? 0),
+        "bytes": totalBytes,
         "peakRms": peakRms,
         "wallSeconds": Date().timeIntervalSince(startedAt),
         "callbacks": callbacks,
@@ -361,7 +429,7 @@ final class TapSession {
 @available(macOS 14.2, *)
 func run() -> Never {
   let session = TapSession()
-  session.start(outPath: outPath)
+  session.start()
 
   var stopped = false
   func stopAndExit() {

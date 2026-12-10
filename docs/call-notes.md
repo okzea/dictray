@@ -8,12 +8,31 @@ as it is; call notes is a separate, long-running mode.
 
 ## Status
 
-Spike done for the hardest piece: macOS system-audio capture.
+Call mode works on macOS from the tray menu.
 
-- `scripts/macos-system-audio-tap.swift` records system output to a mono
-  16-bit WAV through a Core Audio process tap (macOS 14.2+).
-- It is compiled into the macOS bundle and the app declares
-  `NSAudioCaptureUsageDescription`. Nothing in the tray uses it yet.
+- **Start Call Notes** records two tracks: the microphone ("Me") with ffmpeg
+  and system output ("Them") with `scripts/macos-system-audio-tap.swift`, a
+  Core Audio process tap (macOS 14.2+).
+- Both tracks are cut into 30 s WAV segments. Each segment is transcribed as
+  soon as it closes, with the same speech-to-text as dictation (this device's
+  model or a paired host), then deleted.
+- **Stop Call Notes** waits for the last segments, writes `transcript.md` in
+  the call's folder (`<state dir>/calls/<date_time>/`), copies it to the
+  clipboard and opens it.
+- Segments that fail to transcribe stay on disk. Quitting during a call
+  finishes it, waiting up to 30 s for the last segments.
+- The logic is in `src/call-recorder.mjs`, tested in
+  `tests/call-recorder.test.mjs`; the tray only adds the menu item.
+
+## Transcript rules
+
+- Lines are stamped with their segment's start time. Inside one segment the
+  order of the two speakers is unknown, so Me comes first.
+- Segments under about -50 dBFS are skipped: Whisper invents text on
+  near-silence.
+- Without headphones the microphone hears the other side through the
+  speakers. A Me line is dropped when 80% of its words (3 words or more)
+  appear in Them's text from the same or a neighbouring segment.
 
 ## Why a process tap, not ScreenCaptureKit
 
@@ -43,7 +62,11 @@ BlackHole.
 
 ```
 macos-system-audio-tap --out <file.wav> [--seconds <n>]
+macos-system-audio-tap --out-dir <dir> --segment-seconds <n> [--prefix <name>]
 ```
+
+The second form rotates `<dir>/<prefix>-000000.wav`, `-000001.wav`, and so on,
+every `<n>` seconds of audio, each exactly that long except the last.
 
 Stops on SIGINT, SIGTERM, `stop` or EOF on stdin, or after `--seconds`.
 Writes one JSON object per line on stdout:
@@ -52,8 +75,18 @@ Writes one JSON object per line on stdout:
 |---|---|
 | `ready` | `sampleRate`, `tapChannels`, `interleaved`, `outputDevice` |
 | `level` | `rms`, `seconds` (once per second of audio) |
+| `segment` | `index`, `path`, `startSeconds`, `seconds` (a segment closed) |
 | `stopped` | `seconds`, `bytes`, `peakRms`, `silent`, `wallSeconds`, `callbacks`, `deviceFrames`, `writtenFrames`, `paddedFrames` |
 | `error` | `message`, `status` (OSStatus) |
+
+## Known limits
+
+- Room noise on the microphone can still make Whisper invent a sentence,
+  mostly with small models. Voice activity detection per segment would help.
+- During a long silence the tap sends nothing, so a Them segment closes only
+  when sound resumes or the call stops. It is transcribed late, never lost.
+- In a dev checkout the helper runs through `swift` as a script and starts a
+  few seconds after the microphone; the packaged build runs it compiled.
 
 ## Not verified yet
 
@@ -62,18 +95,14 @@ Writes one JSON object per line on stdout:
 - Output device changes mid-call (AirPods connecting): the aggregate device is
   tied to the output device at start.
 
+- The full flow inside the tray app: it was run through `src/call-recorder.mjs`
+  with the real ffmpeg, helper and faster-whisper, not by clicking the menu.
+
 ## Next steps
 
-1. Call mode in the tray: a start/stop menu item, separate from push-to-talk,
-   with a visible recording indicator. Recording a call requires telling the
-   other participants.
-2. Run the microphone capture and this helper side by side, each to its own
-   track.
-3. Rotate both tracks into ~30 s segments and transcribe them while the call
-   runs, so the transcript is ready at hang-up and a crash loses at most one
-   segment.
-4. Merge the two transcripts by timestamp into a "Me / Them" transcript.
-5. Output target: post the transcript as a note to FeedbackHive with a personal
+1. Output target: post the transcript as a note to FeedbackHive with a personal
    access token, then optionally turn it into tasks there.
-6. Linux: record the default sink's `.monitor` source, which the GStreamer
+2. Voice activity detection per segment, to stop invented text on noise.
+3. A recording indicator in the menu bar icon, not only in the menu.
+4. Linux: record the default sink's `.monitor` source, which the GStreamer
    pipeline already opens for echo cancellation.
