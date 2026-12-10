@@ -31,6 +31,11 @@ func fail(_ message: String, status: OSStatus? = nil) -> Never {
   exit(1)
 }
 
+// Gaps shorter than this are clock jitter, not silence to fill.
+let padToleranceSeconds = 0.05
+// RMS under this counts as digital silence.
+let silenceRms = 1e-6
+
 // MARK: - Arguments
 
 var outPath = ""
@@ -263,10 +268,10 @@ final class TapSession {
     ])
   }
 
-  // Writes silence up to `frame`, ignoring jitter under 50 ms.
+  // Writes silence up to `frame`.
   private func pad(to frame: Int) {
     let missing = frame - totalFrames
-    if missing <= Int(format.mSampleRate * 0.05) { return }
+    if missing <= Int(format.mSampleRate * padToleranceSeconds) { return }
     paddedFrames += missing
     // In one-second blocks: a long pause must not allocate the whole gap.
     let block = Int(format.mSampleRate)
@@ -326,7 +331,7 @@ final class TapSession {
         "paddedFrames": paddedFrames,
         // True for a silent call too; with callbacks > 0 and silent, suspect
         // the System Audio Recording permission.
-        "silent": peakRms < 1e-6
+        "silent": peakRms < silenceRms
       ])
     }
   }
