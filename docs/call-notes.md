@@ -30,8 +30,9 @@ BlackHole.
   device idles and no buffers arrive. The helper places each buffer by host
   time and fills gaps with silence, so the file length matches the wall clock
   and lines up with a microphone track.
-- DicTray's own process is excluded from the tap, so its chimes are not
-  recorded.
+- DicTray's chimes are recorded: they play from separate `afplay` processes,
+  which the tap does not exclude. They carry no speech, so they add nothing
+  to a transcript.
 - A spoken sentence played through the speakers, recorded by the helper and
   transcribed with `tiny.en`, came back word for word.
 - Missing permission gives silence, not an error. The `stopped` event reports

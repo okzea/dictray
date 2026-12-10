@@ -167,6 +167,8 @@ final class TapSession {
   private var paddedFrames = 0
 
   func start(outPath: String) {
+    // Excludes only this helper. DicTray's chimes come from separate afplay
+    // processes and are recorded; they carry no speech to transcribe.
     let exclude = ownProcessObject()
     let description = CATapDescription(stereoGlobalTapButExcludeProcesses: exclude == 0 ? [] : [exclude])
     description.uuid = UUID()
@@ -298,13 +300,17 @@ final class TapSession {
     writer?.append(pcm)
     windowFrames += mono.count
     totalFrames += mono.count
-    if windowFrames >= Int(format.mSampleRate) {
-      let rms = (windowSumSquares / Double(windowFrames)).squareRoot()
-      peakRms = max(peakRms, rms)
-      emit(["type": "level", "rms": rms, "seconds": Double(totalFrames) / format.mSampleRate])
-      windowSumSquares = 0
-      windowFrames = 0
-    }
+    if windowFrames >= Int(format.mSampleRate) { flushLevelWindow() }
+  }
+
+  // Folds the current level window into peakRms and reports it.
+  private func flushLevelWindow() {
+    guard windowFrames > 0 else { return }
+    let rms = (windowSumSquares / Double(windowFrames)).squareRoot()
+    peakRms = max(peakRms, rms)
+    emit(["type": "level", "rms": rms, "seconds": Double(totalFrames) / format.mSampleRate])
+    windowSumSquares = 0
+    windowFrames = 0
   }
 
   func stop() {
@@ -317,6 +323,8 @@ final class TapSession {
     let wallFrames = Int(Date().timeIntervalSince(startedAt) * format.mSampleRate)
     writeQueue.sync {
       pad(to: wallFrames)
+      // The last partial second counts too, or a short recording reads as silent.
+      flushLevelWindow()
       writer?.close()
       emit([
         "type": "stopped",
