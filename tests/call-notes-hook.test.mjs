@@ -1,0 +1,89 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  buildCallNotesHookPayload,
+  hookPathEnv,
+  normalizeCallNotesHookCommand,
+  runCallNotesHook
+} from '../src/call-notes-hook.mjs'
+
+const node = process.execPath
+
+test('normalizeCallNotesHookCommand accepts argv arrays only', () => {
+  assert.equal(normalizeCallNotesHookCommand('notes-tool import'), null)
+  assert.equal(normalizeCallNotesHookCommand([]), null)
+  assert.equal(normalizeCallNotesHookCommand(['  ']), null)
+  assert.deepEqual(normalizeCallNotesHookCommand(['tool', 1]), ['tool', '1'])
+})
+
+test('buildCallNotesHookPayload describes the saved call', () => {
+  const payload = buildCallNotesHookPayload({
+    transcriptPath: '/calls/2026-12-11_10-00-00/transcript.md',
+    startedAt: Date.UTC(2026, 11, 11, 10, 0, 0),
+    stoppedAt: Date.UTC(2026, 11, 11, 10, 12, 30),
+    entries: [{}, {}],
+    markdown: '# Call'
+  })
+  assert.deepEqual(payload, {
+    version: 1,
+    transcriptPath: '/calls/2026-12-11_10-00-00/transcript.md',
+    sessionDir: '/calls/2026-12-11_10-00-00',
+    startedAt: '2026-12-11T10:00:00.000Z',
+    durationSeconds: 750,
+    entries: 2,
+    markdown: '# Call'
+  })
+})
+
+test('hookPathEnv appends package manager folders once', () => {
+  assert.equal(hookPathEnv('/usr/bin:/bin', 'darwin'), '/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin')
+  assert.equal(hookPathEnv('/opt/homebrew/bin:/usr/bin', 'darwin'), '/opt/homebrew/bin:/usr/bin:/usr/local/bin')
+  assert.equal(hookPathEnv('C:\\bin', 'win32'), 'C:\\bin')
+})
+
+test('runCallNotesHook passes the payload on stdin and reports the last stdout line', async () => {
+  const script = `
+    let input = ''
+    process.stdin.on('data', (c) => { input += c })
+    process.stdin.on('end', () => {
+      const payload = JSON.parse(input)
+      console.log('working')
+      console.log('Saved ' + payload.entries + ' lines')
+    })
+  `
+  const outcome = await runCallNotesHook({ command: [node, '-e', script], payload: { entries: 3 } })
+  assert.deepEqual(outcome, { ok: true, code: 0, message: 'Saved 3 lines' })
+})
+
+test('runCallNotesHook reports stderr on failure', async () => {
+  const outcome = await runCallNotesHook({
+    command: [node, '-e', 'console.error("first"); console.error("no project chosen"); process.exit(2)'],
+    payload: {}
+  })
+  assert.deepEqual(outcome, { ok: false, code: 2, message: 'no project chosen' })
+})
+
+test('runCallNotesHook survives a command that ignores stdin', async () => {
+  const outcome = await runCallNotesHook({
+    command: [node, '-e', 'process.stdin.destroy(); console.log("ok")'],
+    payload: { markdown: 'x'.repeat(200000) }
+  })
+  assert.equal(outcome.ok, true)
+  assert.equal(outcome.message, 'ok')
+})
+
+test('runCallNotesHook reports a missing command', async () => {
+  const outcome = await runCallNotesHook({ command: ['/nonexistent/call-notes-tool'], payload: {} })
+  assert.equal(outcome.ok, false)
+  assert.match(outcome.message, /ENOENT/)
+})
+
+test('runCallNotesHook stops a command that hangs', async () => {
+  const outcome = await runCallNotesHook({
+    command: [node, '-e', 'setTimeout(() => {}, 60000)'],
+    payload: {},
+    timeoutMs: 200
+  })
+  assert.equal(outcome.ok, false)
+  assert.match(outcome.message, /took too long/)
+})

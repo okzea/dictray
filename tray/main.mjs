@@ -8,6 +8,7 @@ import os from 'node:os'
 import { isLinuxHeadlessHost, isWindowsHeadlessHost, loadHostRuntime, macosConfigHome } from '../src/host-runtime.mjs'
 import { loadConfig, normalizeRewriteProviderId } from '../src/config.mjs'
 import { createCallRecorder, formatCallClock } from '../src/call-recorder.mjs'
+import { buildCallNotesHookPayload, normalizeCallNotesHookCommand, runCallNotesHook } from '../src/call-notes-hook.mjs'
 import { createCaptureBridge } from '../src/capture-bridge.mjs'
 import { createEarconPlayer } from '../src/earcon-player.mjs'
 import {
@@ -362,6 +363,8 @@ let sttPreferences = {
 let gpuAccelerationInstall = null
 let speechEngineSwapInProgress = false
 let preferredInputDeviceId = ''
+// Optional argv run after each call transcript is saved (see call-notes-hook.mjs).
+let callNotesAfterSave = null
 let callRecorder = null
 let callNotesState = { phase: 'idle' }
 // The in-flight stopCallNotes(), so quitting can wait for a call already finishing.
@@ -1606,7 +1609,11 @@ async function finishCallNotes() {
     const issues = result.errors.length ? ` ${result.errors.length} problem(s); failed segments were kept on disk.` : ''
     showNotification(APP_NAME, `Call notes saved and copied to the clipboard.${issues}`)
     if (!isQuitting) {
-      void Promise.resolve(shell.openPath?.(result.transcriptPath)).catch(() => {})
+      if (callNotesAfterSave) {
+        void runCallNotesAfterSave(result)
+      } else {
+        void Promise.resolve(shell.openPath?.(result.transcriptPath)).catch(() => {})
+      }
     }
     return result
   } catch (error) {
@@ -1618,6 +1625,25 @@ async function finishCallNotes() {
     callNotesState = { phase: 'idle' }
     refreshCallNotesMenu()
   }
+}
+
+// Runs after the recorder state is reset, so a new call can start while the
+// command (which may wait on a dialog) is still open. Skipped on quit.
+async function runCallNotesAfterSave(result) {
+  const outcome = await runCallNotesHook({
+    command: callNotesAfterSave,
+    payload: buildCallNotesHookPayload(result)
+  })
+  void appendDiagnosticsLog('call-notes-hook', { ok: outcome.ok, code: outcome.code })
+  if (outcome.ok) {
+    if (outcome.message) {
+      showNotification(APP_NAME, compactText(outcome.message, 160))
+    }
+    return
+  }
+  console.error('[dictray] Call notes command failed:', outcome.message)
+  showNotification(APP_NAME, `Call notes command failed: ${compactText(outcome.message, 120)}`)
+  void Promise.resolve(shell.openPath?.(result.transcriptPath)).catch(() => {})
 }
 
 async function finishCallNotesForQuit() {
@@ -4259,6 +4285,7 @@ async function loadTraySettings() {
     }
   }
   preferredInputDeviceId = normalizeInputDeviceId(parsed?.inputDeviceId)
+  callNotesAfterSave = normalizeCallNotesHookCommand(parsed?.callNotes?.afterSave)
 }
 
 async function saveTraySettings() {
@@ -4274,7 +4301,8 @@ async function saveTraySettings() {
     pressEnterAfterInsert,
     shortcutMode,
     promptHotkey: promptTrayHotkey,
-    inputDeviceId: preferredInputDeviceId || undefined
+    inputDeviceId: preferredInputDeviceId || undefined,
+    callNotes: callNotesAfterSave ? { afterSave: callNotesAfterSave } : undefined
   })
 }
 
