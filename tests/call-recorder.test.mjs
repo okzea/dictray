@@ -186,6 +186,10 @@ test('a call records both tracks, skips silence and writes the transcript', asyn
     assert.match(result.markdown, /\*\*\[00:30\] Them:\*\* line \d/)
     assert.match(result.markdown, /Duration: 01:01/)
     assert.equal(await readFile(result.transcriptPath, 'utf8'), result.markdown)
+    // Every transcribed segment was saved before its audio was deleted.
+    const saved = (await readFile(path.join(dir, 'segments.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
+    assert.equal(saved.length, 3)
+    assert.ok(saved.every((entry) => entry.text.startsWith('line ')))
     // Transcribed and skipped segments are deleted once handled.
     assert.equal(existsSync(path.join(dir, 'me-000001.wav')), false)
     assert.equal(existsSync(path.join(dir, 'them-000001.wav')), false)
@@ -208,4 +212,45 @@ test('Me lines echoing Them nearby are dropped, real replies are kept', () => {
   ]
   const kept = dropEchoedEntries(entries).filter((entry) => entry.track === 'me').map((entry) => entry.index)
   assert.deepEqual(kept, [1, 1, 9])
+})
+
+test('a recorder that fails or dies is reported while the call goes on', async () => {
+  await withSessionDir(async (dir) => {
+    const snapshots = []
+    const children = {}
+    const recorder = createCallRecorder({
+      sessionDir: dir,
+      systemAudioHelper: 'missing-helper',
+      transcribe: async () => ({ transcript: '' }),
+      onChange: (state) => snapshots.push(state),
+      spawn: (command) => {
+        if (command === 'ffmpeg') {
+          return children.me = fakeProcess(async () => {})
+        }
+        // A missing executable: spawn emits `error`, then `close`.
+        const child = fakeProcess(async () => {})
+        queueMicrotask(() => {
+          child.emit('error', new Error('spawn missing-helper ENOENT'))
+          child.emit('close', -2, null)
+        })
+        return child
+      }
+    })
+    recorder.start()
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(recorder.snapshot().failedTracks, ['them'])
+    assert.equal(recorder.snapshot().phase, 'recording')
+    assert.equal(recorder.snapshot().errors.length, 1)
+
+    // The mic recorder then dies mid-call.
+    children.me.emit('close', 1, null)
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(recorder.snapshot().failedTracks, ['them', 'me'])
+    assert.ok(snapshots.some((state) => state.failedTracks.length === 2))
+
+    // Stopping a call whose recorders are gone still saves a transcript.
+    const result = await recorder.stop()
+    assert.equal(result.phase, 'done')
+    assert.match(result.markdown, /Nothing was transcribed/)
+  })
 })

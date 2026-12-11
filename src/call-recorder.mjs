@@ -7,7 +7,7 @@
 // segment N of each track covers the same span of the call.
 
 import { spawn as nodeSpawn } from 'node:child_process'
-import { readFile, unlink, writeFile } from 'node:fs/promises'
+import { appendFile, readFile, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import readline from 'node:readline'
 
@@ -176,8 +176,13 @@ export function createCallRecorder({
     segmentsQueued: 0,
     segmentsDone: 0,
     errors: [],
+    // Tracks whose recorder failed to start or died during the call.
+    failedTracks: [],
     transcriptPath: ''
   }
+  // Each transcribed segment is appended here before its audio is deleted,
+  // so a crash or a cut-short quit never loses text already transcribed.
+  const progressPath = path.join(sessionDir, 'segments.jsonl')
   const entries = []
   const seenSegments = new Set()
   const processes = new Map()
@@ -192,12 +197,19 @@ export function createCallRecorder({
   }
 
   function snapshot() {
-    return { ...state, errors: [...state.errors] }
+    return { ...state, errors: [...state.errors], failedTracks: [...state.failedTracks] }
   }
 
   function recordError(message) {
     state.errors.push(String(message || 'Unknown error'))
     notify()
+  }
+
+  function markTrackFailed(track, message) {
+    if (!state.failedTracks.includes(track)) {
+      state.failedTracks.push(track)
+    }
+    recordError(message)
   }
 
   function enqueueSegment(track, filePath) {
@@ -219,7 +231,9 @@ export function createCallRecorder({
         const result = await transcribe(audio, 'audio/wav')
         const text = String(result?.transcript || '').trim()
         if (text) {
-          entries.push({ track, index, startSeconds: index * segmentSeconds, text })
+          const entry = { track, index, startSeconds: index * segmentSeconds, text }
+          await appendFile(progressPath, `${JSON.stringify(entry)}\n`, 'utf8')
+          entries.push(entry)
         }
       }
       if (!keepAudio) {
@@ -241,18 +255,20 @@ export function createCallRecorder({
       // segment line is never lost.
       child.once('close', (code, signal) => resolve({ code, signal }))
       child.once('error', (error) => {
-        recordError(`${trackLabel(track)} recorder failed to start: ${error?.message || error}`)
+        markTrackFailed(track, `${trackLabel(track)} recorder failed to start: ${error?.message || error}`)
         resolve({ code: -1, signal: null })
       })
     })
+    // Writing `stop` to a recorder that already died must not throw.
+    child.stdin?.on('error', () => {})
     let stderr = ''
     child.stderr?.on('data', (chunk) => {
       stderr = `${stderr}${chunk}`.slice(-2000)
     })
     readline.createInterface({ input: child.stdout }).on('line', onLine)
     exited.then(({ code, signal }) => {
-      if (state.phase === 'recording' && !child.stopRequested) {
-        recordError(`${trackLabel(track)} recorder stopped unexpectedly (${signal || code}). ${stderr.trim()}`.trim())
+      if (state.phase === 'recording' && !child.stopRequested && !state.failedTracks.includes(track)) {
+        markTrackFailed(track, `${trackLabel(track)} recorder stopped unexpectedly (${signal || code}). ${stderr.trim()}`.trim())
       }
     })
     processes.set(track, { child, exited })
@@ -282,7 +298,7 @@ export function createCallRecorder({
       if (event?.type === 'segment' && event.path) {
         enqueueSegment('them', String(event.path))
       } else if (event?.type === 'error') {
-        recordError(`Them recorder: ${event.message || 'failed'}`)
+        markTrackFailed('them', `Them recorder: ${event.message || 'failed'}`)
       }
     })
 

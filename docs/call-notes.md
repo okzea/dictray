@@ -19,8 +19,14 @@ Call mode works on macOS from the tray menu.
 - **Stop Call Notes** waits for the last segments, writes `transcript.md` in
   the call's folder (`<state dir>/calls/<date_time>/`), copies it to the
   clipboard and opens it.
-- Segments that fail to transcribe stay on disk. Quitting during a call
-  finishes it, waiting up to 30 s for the last segments.
+- Each transcribed segment is appended to `segments.jsonl` in the call's
+  folder before its audio is deleted, so a crash keeps what was already
+  transcribed. Segments that fail to transcribe stay on disk.
+- Quitting during a call, or while it is still transcribing, finishes it and
+  waits up to 30 s for the last segments.
+- If a recorder fails to start or dies, a notification says which side is no
+  longer recorded and the menu item says so. With both gone, the call is
+  finished and saved.
 - The logic is in `src/call-recorder.mjs`, tested in
   `tests/call-recorder.test.mjs`; the tray only adds the menu item.
 
@@ -94,6 +100,8 @@ Writes one JSON object per line on stdout:
   spike ran from a host that already had the permission.
 - Output device changes mid-call (AirPods connecting): the aggregate device is
   tied to the output device at start.
+- A duplex output device (a USB interface with inputs): the helper takes the
+  tap's buffers from the end of the list, which is untested on real hardware.
 
 - The full flow inside the tray app: it was run through `src/call-recorder.mjs`
   with the real ffmpeg, helper and faster-whisper, not by clicking the menu.

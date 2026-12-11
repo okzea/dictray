@@ -364,6 +364,8 @@ let speechEngineSwapInProgress = false
 let preferredInputDeviceId = ''
 let callRecorder = null
 let callNotesState = { phase: 'idle' }
+// The in-flight stopCallNotes(), so quitting can wait for a call already finishing.
+let callStopPromise = null
 let inputDeviceState = {
   available: [],
   permission: 'unknown',
@@ -1491,8 +1493,10 @@ function callNotesMenuItems() {
   }
   const phase = callNotesState.phase
   if (phase === 'recording') {
+    const failed = (callNotesState.failedTracks || []).map((track) => (track === 'me' ? 'mic' : 'system audio'))
+    const warning = failed.length ? `, ${failed.join(' and ')} not recording` : ''
     return [{
-      label: `Stop Call Notes (${callNotesElapsedLabel()})`,
+      label: `Stop Call Notes (${callNotesElapsedLabel()}${warning})`,
       command: { action: 'toggle_call_notes' }
     }]
   }
@@ -1544,8 +1548,12 @@ async function startCallNotes() {
         if (state.errors.length > (callNotesState.errors?.length || 0)) {
           console.error(`[dictray] Call notes: ${state.errors.at(-1)}`)
         }
+        const newlyFailed = state.failedTracks.length > (callNotesState.failedTracks?.length || 0)
         callNotesState = state
         refreshCallNotesMenu()
+        if (newlyFailed && state.phase === 'recording') {
+          handleCallRecorderFailure(state)
+        }
       }
     })
     callRecorder.start()
@@ -1560,7 +1568,29 @@ async function startCallNotes() {
   }
 }
 
-async function stopCallNotes() {
+// Warns as soon as a track stops recording. With both gone there is nothing
+// left to record, so the call is finished to save what was transcribed.
+function handleCallRecorderFailure(state) {
+  const detail = compactText(state.errors.at(-1) || '', 120)
+  if (state.failedTracks.length >= 2) {
+    showNotification(APP_NAME, `Call notes stopped: neither the mic nor system audio is recording. ${detail}`)
+    void stopCallNotes()
+    return
+  }
+  const lost = state.failedTracks.includes('me') ? 'Your mic' : 'System audio (the other side)'
+  showNotification(APP_NAME, `${lost} is no longer being recorded. ${detail}`)
+}
+
+function stopCallNotes() {
+  if (!callStopPromise) {
+    callStopPromise = finishCallNotes().finally(() => {
+      callStopPromise = null
+    })
+  }
+  return callStopPromise
+}
+
+async function finishCallNotes() {
   const recorder = callRecorder
   if (!recorder) {
     return null
@@ -1591,10 +1621,11 @@ async function stopCallNotes() {
 }
 
 async function finishCallNotesForQuit() {
-  if (!callRecorder || callNotesState.phase !== 'recording') {
+  if (!callRecorder) {
     return
   }
-  // Segments not transcribed in time stay on disk in the call's folder.
+  // Recording or already finishing, wait for the same stop. Segments not
+  // transcribed in time stay on disk, the rest in segments.jsonl.
   await Promise.race([
     stopCallNotes(),
     new Promise((resolve) => setTimeout(resolve, CALL_NOTES_QUIT_TIMEOUT_MS))
