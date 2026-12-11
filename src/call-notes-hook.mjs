@@ -16,6 +16,8 @@ export const CALL_NOTES_HOOK_VERSION = 1
 // The command may wait for the user (a picker dialog), so allow minutes.
 export const CALL_NOTES_HOOK_TIMEOUT_MS = 10 * 60 * 1000
 const OUTPUT_LIMIT = 64 * 1024
+// After the timeout, how long a command gets to exit on SIGTERM before SIGKILL.
+const KILL_GRACE_MS = 2000
 
 // Apps started from Finder or launchd get a minimal PATH; add the usual
 // package manager folders so a bare command name like `node` still resolves.
@@ -80,6 +82,7 @@ export function runCallNotesHook({
     let stderr = ''
     let settled = false
     let timedOut = false
+    let timer = null
     let child
 
     const finish = (result) => {
@@ -87,7 +90,9 @@ export function runCallNotesHook({
         return
       }
       settled = true
-      clearTimeout(timer)
+      if (timer) {
+        clearTimeout(timer)
+      }
       resolve(result)
     }
 
@@ -101,31 +106,39 @@ export function runCallNotesHook({
       return
     }
 
-    const timer = setTimeout(() => {
-      timedOut = true
+    const kill = (signal) => {
       try {
-        child.kill('SIGTERM')
+        child.kill(signal)
       } catch {
         // Already gone.
       }
+    }
+    const timedOutResult = { ok: false, code: null, message: 'The call notes command took too long and was stopped.' }
+    timer = setTimeout(() => {
+      timedOut = true
+      kill('SIGTERM')
+      // A command that ignores SIGTERM must not hold the hook forever.
+      timer = setTimeout(() => {
+        kill('SIGKILL')
+        finish(timedOutResult)
+      }, KILL_GRACE_MS)
     }, timeoutMs)
 
+    // Keep the tail: the last line is the one reported.
+    child.stdout?.setEncoding?.('utf8')
+    child.stderr?.setEncoding?.('utf8')
     child.stdout?.on('data', (chunk) => {
-      if (stdout.length < OUTPUT_LIMIT) {
-        stdout += chunk
-      }
+      stdout = (stdout + chunk).slice(-OUTPUT_LIMIT)
     })
     child.stderr?.on('data', (chunk) => {
-      if (stderr.length < OUTPUT_LIMIT) {
-        stderr += chunk
-      }
+      stderr = (stderr + chunk).slice(-OUTPUT_LIMIT)
     })
     child.on('error', (error) => {
       finish({ ok: false, code: null, message: String(error?.message || error) })
     })
     child.on('close', (code) => {
       if (timedOut) {
-        finish({ ok: false, code, message: 'The call notes command took too long and was stopped.' })
+        finish({ ...timedOutResult, code })
         return
       }
       if (code === 0) {

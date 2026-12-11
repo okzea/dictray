@@ -87,3 +87,27 @@ test('runCallNotesHook stops a command that hangs', async () => {
   assert.equal(outcome.ok, false)
   assert.match(outcome.message, /took too long/)
 })
+
+test('runCallNotesHook gives up on a command that ignores SIGTERM', async () => {
+  const outcome = await runCallNotesHook({
+    command: [node, '-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)'],
+    payload: {},
+    timeoutMs: 200
+  })
+  assert.equal(outcome.ok, false)
+  assert.match(outcome.message, /took too long/)
+})
+
+test('runCallNotesHook reports the last line of long output', async () => {
+  const outcome = await runCallNotesHook({
+    command: [node, '-e', 'for (let i = 0; i < 5000; i++) console.log("progress line " + i); console.log("https://notes.test/1")'],
+    payload: {}
+  })
+  assert.deepEqual(outcome, { ok: true, code: 0, message: 'https://notes.test/1' })
+})
+
+test('runCallNotesHook reports a command that cannot be spawned', async () => {
+  const outcome = await runCallNotesHook({ command: ['bad\u0000name'], payload: {} })
+  assert.equal(outcome.ok, false)
+  assert.ok(outcome.message)
+})
