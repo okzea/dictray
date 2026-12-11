@@ -18,7 +18,8 @@ Call mode works on macOS from the tray menu.
   model or a paired host), then deleted.
 - **Stop Call Notes** waits for the last segments, writes `transcript.md` in
   the call's folder (`<state dir>/calls/<date_time>/`), copies it to the
-  clipboard and opens it.
+  clipboard and opens it, or runs the after-save command when one is set
+  (see below).
 - Each transcribed segment is appended to `segments.jsonl` in the call's
   folder before its audio is deleted, so a crash keeps what was already
   transcribed. Segments that fail to transcribe stay on disk.
@@ -29,6 +30,26 @@ Call mode works on macOS from the tray menu.
   finished and saved.
 - The logic is in `src/call-recorder.mjs`, tested in
   `tests/call-recorder.test.mjs`; the tray only adds the menu item.
+
+## After-save command
+
+Set `callNotes.afterSave` in `<state dir>/dictation-tray-settings.json` to send
+each transcript somewhere else (a notes app, a ticket, an email):
+
+```json
+{ "callNotes": { "afterSave": ["/path/to/notes-tool", "import"] } }
+```
+
+- It is an argv array, run without a shell, with `/opt/homebrew/bin` and
+  `/usr/local/bin` added to `PATH`. It runs after the call is saved, so a new
+  call can start meanwhile, and is skipped when DicTray quits.
+- stdin gets one JSON object: `version` (1), `transcriptPath`, `sessionDir`,
+  `startedAt` (ISO), `durationSeconds`, `entries` and `markdown`.
+- Exit 0 is success: the last non-empty stdout line, if any, is shown as a
+  notification. Anything else, or running over 10 minutes, is a failure: the
+  last stderr line is shown and the transcript opens instead.
+- The code is in `src/call-notes-hook.mjs`, tested in
+  `tests/call-notes-hook.test.mjs`.
 
 ## Transcript rules
 
@@ -108,8 +129,7 @@ Writes one JSON object per line on stdout:
 
 ## Next steps
 
-1. Output target: post the transcript as a note to FeedbackHive with a personal
-   access token, then optionally turn it into tasks there.
+1. A settings UI for the after-save command; today it is edited by hand.
 2. Voice activity detection per segment, to stop invented text on noise.
 3. A recording indicator in the menu bar icon, not only in the menu.
 4. Linux: record the default sink's `.monitor` source, which the GStreamer
