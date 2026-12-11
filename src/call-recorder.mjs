@@ -1,0 +1,352 @@
+// Call notes: records the microphone ("Me") and what the Mac plays ("Them")
+// as two tracks of fixed-length WAV segments, transcribes each segment as soon
+// as it closes, and writes a timestamped Markdown transcript when the call ends.
+//
+// Segments keep the transcript ready seconds after hang-up and bound what a
+// crash can lose. Both tracks start together and segment on audio time, so
+// segment N of each track covers the same span of the call.
+
+import { spawn as nodeSpawn } from 'node:child_process'
+import { appendFile, readFile, unlink, writeFile } from 'node:fs/promises'
+import path from 'node:path'
+import readline from 'node:readline'
+
+export const CALL_SEGMENT_SECONDS = 30
+// Segments quieter than this (about -50 dBFS) are skipped: Whisper invents
+// text ("Thank you.") on near-silence.
+export const CALL_MIN_SPEECH_RMS = 0.003
+const STOP_TIMEOUT_MS = 10000
+// A Me line is the speakers' echo when this share of its words appears in
+// Them's text from the same or a neighbouring segment.
+export const CALL_ECHO_WORD_SHARE = 0.8
+// Shorter lines ("yes", "okay") are kept: too short to tell echo from reply.
+const CALL_ECHO_MIN_WORDS = 3
+const MIC_SAMPLE_RATE = 16000
+const SEGMENT_FILE_PATTERN = /-(\d{6})\.wav$/
+
+export const CALL_TRACKS = [
+  { id: 'me', label: 'Me' },
+  { id: 'them', label: 'Them' }
+]
+
+export function segmentIndexFromPath(filePath) {
+  const match = SEGMENT_FILE_PATTERN.exec(String(filePath || ''))
+  return match ? Number(match[1]) : -1
+}
+
+// RMS of a 16-bit PCM WAV, normalized to 0..1. Walks the RIFF chunks because
+// ffmpeg writes a LIST chunk before `data`.
+export function wavRms(buffer) {
+  if (!buffer || buffer.length < 12 || buffer.toString('ascii', 0, 4) !== 'RIFF') {
+    return 0
+  }
+  let offset = 12
+  while (offset + 8 <= buffer.length) {
+    const id = buffer.toString('ascii', offset, offset + 4)
+    const size = buffer.readUInt32LE(offset + 4)
+    const start = offset + 8
+    if (id === 'data') {
+      const end = Math.min(buffer.length, start + size)
+      const samples = Math.floor((end - start) / 2)
+      if (samples === 0) {
+        return 0
+      }
+      let sum = 0
+      for (let i = 0; i < samples; i += 1) {
+        const value = buffer.readInt16LE(start + i * 2) / 32768
+        sum += value * value
+      }
+      return Math.sqrt(sum / samples)
+    }
+    offset = start + size + (size % 2)
+  }
+  return 0
+}
+
+export function formatCallClock(totalSeconds) {
+  const seconds = Math.max(0, Math.floor(Number(totalSeconds) || 0))
+  const hours = Math.floor(seconds / 3600)
+  const minutes = Math.floor((seconds % 3600) / 60)
+  const rest = seconds % 60
+  const mmss = `${String(minutes).padStart(2, '0')}:${String(rest).padStart(2, '0')}`
+  return hours > 0 ? `${hours}:${mmss}` : mmss
+}
+
+function trackOrder(trackId) {
+  const index = CALL_TRACKS.findIndex((track) => track.id === trackId)
+  return index < 0 ? CALL_TRACKS.length : index
+}
+
+function trackLabel(trackId) {
+  return CALL_TRACKS.find((track) => track.id === trackId)?.label || trackId
+}
+
+function words(text) {
+  return String(text || '').toLowerCase().match(/[\p{L}\p{N}']+/gu) || []
+}
+
+// Without headphones the microphone also hears the other side through the
+// speakers, so the same sentence is transcribed on both tracks. Drops Me
+// entries made mostly of words Them said around the same time.
+export function dropEchoedEntries(entries, { wordShare = CALL_ECHO_WORD_SHARE } = {}) {
+  const themWords = new Map()
+  for (const entry of entries) {
+    if (entry.track === 'them') {
+      themWords.set(entry.index, words(entry.text))
+    }
+  }
+  return entries.filter((entry) => {
+    if (entry.track !== 'me') {
+      return true
+    }
+    const mine = words(entry.text)
+    if (mine.length < CALL_ECHO_MIN_WORDS) {
+      return true
+    }
+    const nearby = new Set([
+      ...(themWords.get(entry.index - 1) || []),
+      ...(themWords.get(entry.index) || []),
+      ...(themWords.get(entry.index + 1) || [])
+    ])
+    const shared = mine.filter((word) => nearby.has(word)).length
+    return shared / mine.length < wordShare
+  })
+}
+
+// Entries: { track, index, startSeconds, text }. Within one segment the order
+// of the two speakers is unknown, so Me comes before Them.
+export function buildCallTranscript({ startedAt, durationSeconds, entries }) {
+  const started = new Date(startedAt)
+  const pad = (value) => String(value).padStart(2, '0')
+  const title = `${started.getFullYear()}-${pad(started.getMonth() + 1)}-${pad(started.getDate())} ${pad(started.getHours())}:${pad(started.getMinutes())}`
+  const lines = [`# Call notes, ${title}`, '', `Duration: ${formatCallClock(durationSeconds)}`, '']
+  const sorted = [...entries]
+    .filter((entry) => String(entry?.text || '').trim())
+    .sort((a, b) => (a.startSeconds - b.startSeconds) || (trackOrder(a.track) - trackOrder(b.track)))
+  if (!sorted.length) {
+    lines.push('_Nothing was transcribed._')
+  }
+  for (const entry of sorted) {
+    lines.push(`**[${formatCallClock(entry.startSeconds)}] ${trackLabel(entry.track)}:** ${String(entry.text).trim()}`, '')
+  }
+  return `${lines.join('\n').trimEnd()}\n`
+}
+
+export function micRecorderArgs({ deviceId, sessionDir, segmentSeconds }) {
+  return [
+    '-hide_banner',
+    '-loglevel', 'error',
+    '-f', 'avfoundation',
+    '-i', `:${String(deviceId || '').trim() || 'default'}`,
+    '-vn',
+    '-ac', '1',
+    '-ar', String(MIC_SAMPLE_RATE),
+    '-c:a', 'pcm_s16le',
+    '-f', 'segment',
+    '-segment_time', String(segmentSeconds),
+    '-reset_timestamps', '1',
+    // Each closed segment's file name is printed on stdout.
+    '-segment_list', 'pipe:1',
+    '-segment_list_type', 'flat',
+    path.join(sessionDir, 'me-%06d.wav')
+  ]
+}
+
+export function systemRecorderArgs({ sessionDir, segmentSeconds }) {
+  return ['--out-dir', sessionDir, '--segment-seconds', String(segmentSeconds), '--prefix', 'them']
+}
+
+export function createCallRecorder({
+  sessionDir,
+  ffmpegBin = 'ffmpeg',
+  systemAudioHelper,
+  micDeviceId = '',
+  segmentSeconds = CALL_SEGMENT_SECONDS,
+  minSpeechRms = CALL_MIN_SPEECH_RMS,
+  keepAudio = false,
+  transcribe,
+  onChange = () => {},
+  spawn = nodeSpawn,
+  now = Date.now
+}) {
+  const state = {
+    phase: 'idle',
+    startedAt: 0,
+    stoppedAt: 0,
+    segmentsQueued: 0,
+    segmentsDone: 0,
+    errors: [],
+    // Tracks whose recorder failed to start or died during the call.
+    failedTracks: [],
+    transcriptPath: ''
+  }
+  // Each transcribed segment is appended here before its audio is deleted,
+  // so a crash or a cut-short quit never loses text already transcribed.
+  const progressPath = path.join(sessionDir, 'segments.jsonl')
+  const entries = []
+  const seenSegments = new Set()
+  const processes = new Map()
+  let queue = Promise.resolve()
+
+  function notify() {
+    try {
+      onChange(snapshot())
+    } catch {
+      // A listener failure must not stop the recording.
+    }
+  }
+
+  function snapshot() {
+    return { ...state, errors: [...state.errors], failedTracks: [...state.failedTracks] }
+  }
+
+  function recordError(message) {
+    state.errors.push(String(message || 'Unknown error'))
+    notify()
+  }
+
+  function markTrackFailed(track, message) {
+    if (!state.failedTracks.includes(track)) {
+      state.failedTracks.push(track)
+    }
+    recordError(message)
+  }
+
+  function enqueueSegment(track, filePath) {
+    const index = segmentIndexFromPath(filePath)
+    const key = `${track}:${index}`
+    if (index < 0 || seenSegments.has(key)) {
+      return
+    }
+    seenSegments.add(key)
+    state.segmentsQueued += 1
+    notify()
+    queue = queue.then(() => transcribeSegment(track, index, filePath))
+  }
+
+  async function transcribeSegment(track, index, filePath) {
+    try {
+      const audio = await readFile(filePath)
+      if (wavRms(audio) >= minSpeechRms) {
+        const result = await transcribe(audio, 'audio/wav')
+        const text = String(result?.transcript || '').trim()
+        if (text) {
+          const entry = { track, index, startSeconds: index * segmentSeconds, text }
+          await appendFile(progressPath, `${JSON.stringify(entry)}\n`, 'utf8')
+          entries.push(entry)
+        }
+      }
+      if (!keepAudio) {
+        await unlink(filePath).catch(() => {})
+      }
+    } catch (error) {
+      // The segment stays on disk so the audio is not lost.
+      recordError(`${trackLabel(track)} segment ${index}: ${error?.message || error}`)
+    } finally {
+      state.segmentsDone += 1
+      notify()
+    }
+  }
+
+  function startTrack(track, command, args, onLine) {
+    const child = spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'] })
+    const exited = new Promise((resolve) => {
+      // `close`, not `exit`: it waits for stdout to drain, so the last
+      // segment line is never lost.
+      child.once('close', (code, signal) => resolve({ code, signal }))
+      child.once('error', (error) => {
+        markTrackFailed(track, `${trackLabel(track)} recorder failed to start: ${error?.message || error}`)
+        resolve({ code: -1, signal: null })
+      })
+    })
+    // Writing `stop` to a recorder that already died must not throw.
+    child.stdin?.on('error', () => {})
+    let stderr = ''
+    child.stderr?.on('data', (chunk) => {
+      stderr = `${stderr}${chunk}`.slice(-2000)
+    })
+    readline.createInterface({ input: child.stdout }).on('line', onLine)
+    exited.then(({ code, signal }) => {
+      if (state.phase === 'recording' && !child.stopRequested && !state.failedTracks.includes(track)) {
+        markTrackFailed(track, `${trackLabel(track)} recorder stopped unexpectedly (${signal || code}). ${stderr.trim()}`.trim())
+      }
+    })
+    processes.set(track, { child, exited })
+  }
+
+  function start() {
+    if (state.phase !== 'idle') {
+      throw new Error('This call recorder was already started.')
+    }
+    state.phase = 'recording'
+    state.startedAt = now()
+
+    startTrack('me', ffmpegBin, micRecorderArgs({ deviceId: micDeviceId, sessionDir, segmentSeconds }), (line) => {
+      const name = String(line || '').trim()
+      if (name) {
+        enqueueSegment('me', path.join(sessionDir, path.basename(name)))
+      }
+    })
+
+    startTrack('them', systemAudioHelper, systemRecorderArgs({ sessionDir, segmentSeconds }), (line) => {
+      let event = null
+      try {
+        event = JSON.parse(line)
+      } catch {
+        return
+      }
+      if (event?.type === 'segment' && event.path) {
+        enqueueSegment('them', String(event.path))
+      } else if (event?.type === 'error') {
+        markTrackFailed('them', `Them recorder: ${event.message || 'failed'}`)
+      }
+    })
+
+    notify()
+    return snapshot()
+  }
+
+  async function stopProcess({ child, exited }, stopLine) {
+    child.stopRequested = true
+    try {
+      child.stdin?.write(stopLine)
+      child.stdin?.end()
+    } catch {
+      // Already gone.
+    }
+    const timer = setTimeout(() => child.kill('SIGTERM'), STOP_TIMEOUT_MS)
+    await exited
+    clearTimeout(timer)
+  }
+
+  async function stop() {
+    if (state.phase !== 'recording') {
+      throw new Error('No call is being recorded.')
+    }
+    state.phase = 'finishing'
+    state.stoppedAt = now()
+    notify()
+
+    // ffmpeg finalizes on `q`; the helper on `stop`. Both report their last
+    // segment on the way out.
+    await Promise.all([
+      processes.has('me') ? stopProcess(processes.get('me'), 'q\n') : null,
+      processes.has('them') ? stopProcess(processes.get('them'), 'stop\n') : null
+    ])
+    await queue
+
+    const kept = dropEchoedEntries(entries)
+    const markdown = buildCallTranscript({
+      startedAt: state.startedAt,
+      durationSeconds: (state.stoppedAt - state.startedAt) / 1000,
+      entries: kept
+    })
+    state.transcriptPath = path.join(sessionDir, 'transcript.md')
+    await writeFile(state.transcriptPath, markdown, 'utf8')
+    state.phase = 'done'
+    notify()
+    return { ...snapshot(), markdown, entries: kept }
+  }
+
+  return { start, stop, snapshot }
+}

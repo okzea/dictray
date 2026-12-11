@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import os from 'node:os'
 import { isLinuxHeadlessHost, isWindowsHeadlessHost, loadHostRuntime, macosConfigHome } from '../src/host-runtime.mjs'
 import { loadConfig, normalizeRewriteProviderId } from '../src/config.mjs'
+import { createCallRecorder, formatCallClock } from '../src/call-recorder.mjs'
 import { createCaptureBridge } from '../src/capture-bridge.mjs'
 import { createEarconPlayer } from '../src/earcon-player.mjs'
 import {
@@ -127,6 +128,9 @@ const MACOS_ONBOARDING_HELPER = path.join(__dirname, '..', 'scripts', 'macos-onb
 const MACOS_OVERLAY_DIR = path.join(macosConfigHome(), 'overlay')
 const MACOS_OVERLAY_STATE_PATH = path.join(MACOS_OVERLAY_DIR, 'status.json')
 const MACOS_OVERLAY_HELPER = path.join(__dirname, '..', 'scripts', 'macos-voice-overlay')
+const MACOS_SYSTEM_AUDIO_HELPER = path.join(__dirname, '..', 'scripts', 'macos-system-audio-tap')
+// How long quitting waits for a call's last segments to be transcribed.
+const CALL_NOTES_QUIT_TIMEOUT_MS = 30000
 const MACOS_MENU_POLL_INTERVAL_MS = 500
 const WINDOWS_APPDATA_HOME = String(process.env.APPDATA || '').trim() || path.join(os.homedir(), 'AppData', 'Roaming')
 const WINDOWS_TRAY_DIR = path.join(WINDOWS_APPDATA_HOME, 'DicTray', 'tray')
@@ -358,6 +362,10 @@ let sttPreferences = {
 let gpuAccelerationInstall = null
 let speechEngineSwapInProgress = false
 let preferredInputDeviceId = ''
+let callRecorder = null
+let callNotesState = { phase: 'idle' }
+// The in-flight stopCallNotes(), so quitting can wait for a call already finishing.
+let callStopPromise = null
 let inputDeviceState = {
   available: [],
   permission: 'unknown',
@@ -981,6 +989,7 @@ function buildDetailedControlMenu(options = {}) {
         action: 'toggle'
       }
     },
+    ...callNotesMenuItems(),
     {
       label: 'History',
       submenu: historyMenu
@@ -1466,6 +1475,163 @@ function scheduleGnomePanelStateSync(delayMs = 0) {
 
 let gnomePanelCommandProcessing = false
 
+// Call notes: records the microphone and system audio of a call, transcribes it
+// in segments while it runs, and saves a Markdown transcript at the end.
+// macOS only for now: system audio comes from a Core Audio process tap.
+function callNotesAvailable() {
+  return process.platform === 'darwin' && existsSync(MACOS_SYSTEM_AUDIO_HELPER)
+}
+
+function callNotesElapsedLabel() {
+  const startedAt = Number(callNotesState.startedAt) || Date.now()
+  return formatCallClock((Date.now() - startedAt) / 1000)
+}
+
+function callNotesMenuItems() {
+  if (!callNotesAvailable()) {
+    return []
+  }
+  const phase = callNotesState.phase
+  if (phase === 'recording') {
+    const failed = (callNotesState.failedTracks || []).map((track) => (track === 'me' ? 'mic' : 'system audio'))
+    const warning = failed.length ? `, ${failed.join(' and ')} not recording` : ''
+    return [{
+      label: `Stop Call Notes (${callNotesElapsedLabel()}${warning})`,
+      command: { action: 'toggle_call_notes' }
+    }]
+  }
+  if (phase === 'finishing') {
+    const left = Math.max(0, (callNotesState.segmentsQueued || 0) - (callNotesState.segmentsDone || 0))
+    return [{
+      label: left > 0 ? `Transcribing Call (${left} left)` : 'Saving Call Notes',
+      enabled: false
+    }]
+  }
+  return [{
+    label: 'Start Call Notes',
+    command: { action: 'toggle_call_notes' }
+  }]
+}
+
+function refreshCallNotesMenu() {
+  rebuildMenu()
+  void syncMacosMenuState()
+}
+
+function callSessionDirName(date = new Date()) {
+  const pad = (value) => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}_${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`
+}
+
+async function toggleCallNotes() {
+  if (callNotesState.phase === 'recording') {
+    await stopCallNotes()
+  } else if (callNotesState.phase === 'idle') {
+    await startCallNotes()
+  }
+}
+
+async function startCallNotes() {
+  if (!callNotesAvailable() || callRecorder) {
+    return
+  }
+  const sessionDir = path.join(stateDir || path.join(os.tmpdir(), 'dictray'), 'calls', callSessionDirName())
+  try {
+    await mkdir(sessionDir, { recursive: true })
+    callRecorder = createCallRecorder({
+      sessionDir,
+      ffmpegBin: String(process.env.DICTATION_TRAY_CAPTURE_FFMPEG_BIN || runtimeConfig?.stt?.local?.ffmpegBin || 'ffmpeg').trim() || 'ffmpeg',
+      systemAudioHelper: MACOS_SYSTEM_AUDIO_HELPER,
+      micDeviceId: preferredInputDeviceId,
+      transcribe: (audio, contentType) => transcribeDictationAudio(audio, contentType),
+      onChange: (state) => {
+        if (state.errors.length > (callNotesState.errors?.length || 0)) {
+          console.error(`[dictray] Call notes: ${state.errors.at(-1)}`)
+        }
+        const newlyFailed = state.failedTracks.length > (callNotesState.failedTracks?.length || 0)
+        callNotesState = state
+        refreshCallNotesMenu()
+        if (newlyFailed && state.phase === 'recording') {
+          handleCallRecorderFailure(state)
+        }
+      }
+    })
+    callRecorder.start()
+    void appendDiagnosticsLog('call-notes-start', { sessionDir })
+    showNotification(APP_NAME, 'Recording this call. Let the other participants know.')
+  } catch (error) {
+    callRecorder = null
+    callNotesState = { phase: 'idle' }
+    console.error('[dictray] Call notes failed to start:', error?.message || error)
+    showNotification(APP_NAME, `Call notes could not start: ${compactText(error?.message || String(error), 120)}`)
+    refreshCallNotesMenu()
+  }
+}
+
+// Warns as soon as a track stops recording. With both gone there is nothing
+// left to record, so the call is finished to save what was transcribed.
+function handleCallRecorderFailure(state) {
+  const detail = compactText(state.errors.at(-1) || '', 120)
+  if (state.failedTracks.length >= 2) {
+    showNotification(APP_NAME, `Call notes stopped: neither the mic nor system audio is recording. ${detail}`)
+    void stopCallNotes()
+    return
+  }
+  const lost = state.failedTracks.includes('me') ? 'Your mic' : 'System audio (the other side)'
+  showNotification(APP_NAME, `${lost} is no longer being recorded. ${detail}`)
+}
+
+function stopCallNotes() {
+  if (!callStopPromise) {
+    callStopPromise = finishCallNotes().finally(() => {
+      callStopPromise = null
+    })
+  }
+  return callStopPromise
+}
+
+async function finishCallNotes() {
+  const recorder = callRecorder
+  if (!recorder) {
+    return null
+  }
+  try {
+    const result = await recorder.stop()
+    clipboard.writeText(result.markdown)
+    void appendDiagnosticsLog('call-notes-saved', {
+      transcriptPath: result.transcriptPath,
+      entries: result.entries.length,
+      errors: result.errors.length
+    })
+    const issues = result.errors.length ? ` ${result.errors.length} problem(s); failed segments were kept on disk.` : ''
+    showNotification(APP_NAME, `Call notes saved and copied to the clipboard.${issues}`)
+    if (!isQuitting) {
+      void Promise.resolve(shell.openPath?.(result.transcriptPath)).catch(() => {})
+    }
+    return result
+  } catch (error) {
+    console.error('[dictray] Call notes failed to finish:', error?.message || error)
+    showNotification(APP_NAME, `Call notes could not be saved: ${compactText(error?.message || String(error), 120)}`)
+    return null
+  } finally {
+    callRecorder = null
+    callNotesState = { phase: 'idle' }
+    refreshCallNotesMenu()
+  }
+}
+
+async function finishCallNotesForQuit() {
+  if (!callRecorder) {
+    return
+  }
+  // Recording or already finishing, wait for the same stop. Segments not
+  // transcribed in time stay on disk, the rest in segments.jsonl.
+  await Promise.race([
+    stopCallNotes(),
+    new Promise((resolve) => setTimeout(resolve, CALL_NOTES_QUIT_TIMEOUT_MS))
+  ])
+}
+
 async function handleExternalMenuCommand(command = {}) {
   const action = String(command?.action || '').trim()
   void appendDiagnosticsLog('external-menu-command', {
@@ -1591,6 +1757,9 @@ async function handleExternalMenuCommand(command = {}) {
       break
     case 'open_quick_start':
       void openOnboardingWindow({ markSeen: true })
+      break
+    case 'toggle_call_notes':
+      void toggleCallNotes()
       break
     case 'quit_app':
       app.quit()
@@ -8443,6 +8612,7 @@ async function performQuitCleanup() {
   globalShortcut.unregisterAll()
 
   quitCleanupPromise = (async () => {
+    await finishCallNotesForQuit()
     const server = controlServer
     controlServer = null
     await server?.close?.().catch((error) => {
