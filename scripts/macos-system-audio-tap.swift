@@ -162,6 +162,7 @@ final class TapSession {
   private var firstSampleTime: Double = -1
   private var lastSampleEnd: Double = 0
   private var callbacks = 0
+  private var skippedBuffers = 0
   private var startedAt = Date()
   private var startNanos: UInt64 = 0
   private var paddedFrames = 0
@@ -210,11 +211,19 @@ final class TapSession {
 
     let channels = Int(format.mChannelsPerFrame)
     let nonInterleaved = format.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0
+    // The tap delivers one interleaved buffer, or one buffer per channel.
+    let tapBufferCount = nonInterleaved ? channels : 1
 
     status = AudioDeviceCreateIOProcIDWithBlock(&procID, aggregateID, nil) { [weak self] _, inData, inTime, _, _ in
       guard let self else { return }
       self.callbacks += 1
-      let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inData))
+      let allBuffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inData))
+      // A duplex output device (a USB interface with inputs) adds its own
+      // input streams to the aggregate ahead of the tap's, so the tap's
+      // buffers are the last ones in the list.
+      guard allBuffers.count >= tapBufferCount else { return }
+      let buffers = allBuffers[(allBuffers.count - tapBufferCount)...]
+      self.skippedBuffers = allBuffers.count - tapBufferCount
       guard let first = buffers.first, let firstData = first.mData else { return }
       let frames = nonInterleaved
         ? Int(first.mDataByteSize) / MemoryLayout<Float>.size
@@ -333,6 +342,8 @@ final class TapSession {
         "peakRms": peakRms,
         "wallSeconds": Date().timeIntervalSince(startedAt),
         "callbacks": callbacks,
+        // Hardware input buffers ahead of the tap's (duplex output devices).
+        "skippedBuffers": skippedBuffers,
         // Frames the device clock says elapsed; more than written means drops.
         "deviceFrames": firstSampleTime < 0 ? 0 : lastSampleEnd - firstSampleTime,
         "writtenFrames": totalFrames,
