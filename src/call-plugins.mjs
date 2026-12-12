@@ -5,7 +5,7 @@
 import { spawn as nodeSpawn } from 'node:child_process'
 import path from 'node:path'
 import readline from 'node:readline'
-import { hookPathEnv } from './call-notes-hook.mjs'
+import { hookPathEnv, killProcessTree, PIPE_CLOSE_GRACE_MS } from './call-notes-hook.mjs'
 
 export const CALL_PLUGIN_PROTOCOL_VERSION = 1
 // How long a plugin gets after `end` to wrap up before it is terminated.
@@ -290,7 +290,10 @@ export function createCallPluginHost({
     try {
       child = spawn(plugin.command[0], plugin.command.slice(1), {
         stdio: ['pipe', 'pipe', 'pipe'],
-        env: { ...env, PATH: hookPathEnv(env.PATH) }
+        env: { ...env, PATH: hookPathEnv(env.PATH) },
+        // Its own process group, so ending it also ends what it started.
+        detached: process.platform !== 'win32',
+        windowsHide: true
       })
     } catch (error) {
       onPluginExit({ name: plugin.name, expected: false, message: String(error?.message || error) })
@@ -309,6 +312,11 @@ export function createCallPluginHost({
         onPluginExit({ name: plugin.name, expected: ended, ...result })
       }
       child.once('close', (code, signal) => finish({ code, signal, message: '' }))
+      // 'close' also waits for the pipes, which a leftover subprocess may keep
+      // open: after the plugin itself exited, give them a moment, then move on.
+      child.once('exit', (code, signal) => {
+        setTimeout(() => finish({ code, signal, message: '' }), PIPE_CLOSE_GRACE_MS).unref?.()
+      })
       child.once('error', (error) => finish({ code: null, signal: null, message: String(error?.message || error) }))
     })
     // A plugin that closes stdin early is not an error for DicTray.
@@ -377,13 +385,7 @@ export function createCallPluginHost({
   }
 
   async function terminate(item) {
-    const kill = (signal) => {
-      try {
-        item.child.kill(signal)
-      } catch {
-        // Already gone.
-      }
-    }
+    const kill = (signal) => killProcessTree(item.child, signal)
     kill('SIGTERM')
     const timer = setTimeout(() => kill('SIGKILL'), KILL_GRACE_MS)
     await item.exited

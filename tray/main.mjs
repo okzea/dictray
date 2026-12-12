@@ -1721,6 +1721,10 @@ function endCallPlugins(result, { graceMs } = {}) {
     return
   }
   callPluginHost = null
+  // Show the call as ended now: plugins may take a while to exit.
+  if (callPanelHost === host) {
+    syncCallPanel(host.panelState())
+  }
   // Quitting cannot wait for plugins as long as a normal end does.
   if (!graceMs && isQuitting) {
     graceMs = CALL_PLUGINS_QUIT_GRACE_MS
@@ -1836,7 +1840,7 @@ async function openCallPanelSource(source) {
   if (action === 'open') {
     await Promise.resolve(shell.openPath?.(filePath)).catch(() => {})
   } else if (action === 'reveal') {
-    shell.showItemInFolder?.(filePath)
+    await Promise.resolve(shell.showItemInFolder?.(filePath)).catch(() => {})
   }
 }
 

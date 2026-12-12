@@ -166,6 +166,33 @@ test('a plugin that ignores the end is terminated after the grace period', async
   assert.ok(Date.now() - started < 3000)
 })
 
+test('ending a plugin also ends the subprocesses it started', { skip: process.platform === 'win32' }, async () => {
+  // The plugin starts a long subprocess that inherits its output, then
+  // ignores the end: both must be gone, and end() must not wait for them.
+  const script = `
+    const { spawn } = require('node:child_process')
+    const sub = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'inherit' })
+    console.log(JSON.stringify({ type: 'status', text: String(sub.pid) }))
+    process.stdin.resume()
+    process.stdin.on('end', () => setInterval(() => {}, 1000))
+  `
+  const host = createCallPluginHost({ plugins: [{ name: 'parent', command: [node, '-e', script] }] })
+  host.start()
+  const subPid = Number(await waitFor(() => host.panelState().statuses?.[0]?.text))
+  assert.ok(subPid > 0)
+  const started = Date.now()
+  await host.end({}, { graceMs: 100 })
+  assert.ok(Date.now() - started < 3000, 'end() waited for the subprocess')
+  await waitFor(() => {
+    try {
+      process.kill(subPid, 0)
+      return false
+    } catch {
+      return true
+    }
+  }, 3000)
+})
+
 test('only a source the card offers can be opened', () => {
   const cards = [{ key: 'p\u0000c1', sources: [{ label: 'Docs', url: 'https://example.com' }, { label: 'f', path: '/repo/a.js:3' }] }]
   assert.deepEqual(findCardSource(cards, 'p\u0000c1', 'https://example.com'), { url: 'https://example.com' })

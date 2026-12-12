@@ -463,6 +463,26 @@ function openWithSystemHandler(target) {
   }
 }
 
+// Shows a file selected in Finder or Explorer, the way Electron's
+// shell.showItemInFolder would.
+function revealWithSystemHandler(target) {
+  const value = String(target || '')
+  if (!value) {
+    return
+  }
+  try {
+    if (process.platform === 'darwin') {
+      spawnDetached('open', ['-R', value])
+    } else if (process.platform === 'win32') {
+      spawnDetached('explorer.exe', [`/select,${value}`])
+    } else {
+      spawnDetached('xdg-open', [path.dirname(value)])
+    }
+  } catch {
+    // ignore
+  }
+}
+
 class HeadlessNotification {
   constructor({ title = '', body = '' } = {}) {
     this.title = String(title || '').trim() || 'DicTray'
@@ -1016,6 +1036,9 @@ function createHeadlessRuntime({
       openExternal(url) {
         openWithSystemHandler(url)
         return Promise.resolve()
+      },
+      showItemInFolder(targetPath) {
+        revealWithSystemHandler(targetPath)
       }
     },
     Tray: HeadlessTray,
