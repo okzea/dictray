@@ -1898,6 +1898,8 @@ function buildMacosMenuPayload() {
   return {
     ...payload,
     platform: 'darwin',
+    // A call is being recorded: the menu-bar icon carries a red dot.
+    callRecording: callNotesState.phase === 'recording',
     menu: buildDetailedControlMenu({ duckingSlider: true })
   }
 }

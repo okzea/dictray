@@ -13,6 +13,8 @@ Call mode works on macOS from the tray menu.
 - **Start Call Notes** records two tracks: the microphone ("Me") with ffmpeg
   and system output ("Them") with `scripts/macos-system-audio-tap.swift`, a
   Core Audio process tap (macOS 14.2+).
+- While a call records, the menu bar icon carries a red dot on the D's
+  top-right corner, on top of the dictating and linked looks.
 - Both tracks are cut into 30 s WAV segments. Each segment is transcribed as
   soon as it closes, with the same speech-to-text as dictation (this device's
   model or a paired host), then deleted.
@@ -131,6 +133,5 @@ Writes one JSON object per line on stdout:
 
 1. A settings UI for the after-save command; today it is edited by hand.
 2. Voice activity detection per segment, to stop invented text on noise.
-3. A recording indicator in the menu bar icon, not only in the menu.
-4. Linux: record the default sink's `.monitor` source, which the GStreamer
+3. Linux: record the default sink's `.monitor` source, which the GStreamer
    pipeline already opens for echo cancellation.
