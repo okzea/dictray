@@ -91,6 +91,7 @@ async function main() {
     await run('swiftc', ['-typecheck', path.join(rootDir, 'scripts', 'macos-voice-overlay.swift')])
     await run('swiftc', ['-typecheck', path.join(rootDir, 'scripts', 'macos-ui-automation.swift')])
     await run('swiftc', ['-typecheck', path.join(rootDir, 'scripts', 'macos-system-audio-tap.swift')])
+    await run('swiftc', ['-typecheck', path.join(rootDir, 'scripts', 'macos-call-panel.swift')])
     log('Checked macOS Swift helpers.')
   }
 

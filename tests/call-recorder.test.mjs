@@ -12,6 +12,7 @@ import {
   dropEchoedEntries,
   formatCallClock,
   micRecorderArgs,
+  normalizeCallSegmentSeconds,
   segmentIndexFromPath,
   wavRms
 } from '../src/call-recorder.mjs'
@@ -131,6 +132,7 @@ async function withSessionDir(fn) {
 test('a call records both tracks, skips silence and writes the transcript', async () => {
   await withSessionDir(async (dir) => {
     const transcribed = []
+    const live = []
     const spawned = []
     const children = {}
     let clock = 1000
@@ -139,6 +141,7 @@ test('a call records both tracks, skips silence and writes the transcript', asyn
       systemAudioHelper: 'tap-helper',
       segmentSeconds: 30,
       now: () => clock,
+      onEntry: (entry) => live.push(`${entry.track}:${entry.index}`),
       transcribe: async (audio, contentType) => {
         assert.equal(contentType, 'audio/wav')
         transcribed.push(audio.length)
@@ -183,6 +186,8 @@ test('a call records both tracks, skips silence and writes the transcript', asyn
     assert.equal(result.segmentsDone, 4)
     assert.equal(transcribed.length, 3)
     assert.deepEqual(result.entries.map((entry) => `${entry.track}:${entry.index}`).sort(), ['me:0', 'them:0', 'them:1'])
+    // Each entry was passed on live, in the order it was transcribed.
+    assert.deepEqual([...live].sort(), ['me:0', 'them:0', 'them:1'])
     assert.match(result.markdown, /\*\*\[00:30\] Them:\*\* line \d/)
     assert.match(result.markdown, /Duration: 01:01/)
     assert.equal(await readFile(result.transcriptPath, 'utf8'), result.markdown)
@@ -253,4 +258,13 @@ test('a recorder that fails or dies is reported while the call goes on', async (
     assert.equal(result.phase, 'done')
     assert.match(result.markdown, /Nothing was transcribed/)
   })
+})
+
+test('segment length from the settings stays within bounds', () => {
+  assert.equal(normalizeCallSegmentSeconds(undefined), 0)
+  assert.equal(normalizeCallSegmentSeconds('abc'), 0)
+  assert.equal(normalizeCallSegmentSeconds(0), 0)
+  assert.equal(normalizeCallSegmentSeconds(2), 5)
+  assert.equal(normalizeCallSegmentSeconds(12.4), 12)
+  assert.equal(normalizeCallSegmentSeconds(900), 120)
 })

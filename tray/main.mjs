@@ -1,13 +1,14 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, readFileSync, watch as fsWatch, writeFileSync } from 'node:fs'
-import { access, appendFile, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { access, appendFile, mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import readline from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import os from 'node:os'
 import { isLinuxHeadlessHost, isWindowsHeadlessHost, loadHostRuntime, macosConfigHome } from '../src/host-runtime.mjs'
 import { loadConfig, normalizeRewriteProviderId } from '../src/config.mjs'
-import { createCallRecorder, formatCallClock } from '../src/call-recorder.mjs'
+import { CALL_LIVE_SEGMENT_SECONDS, CALL_SEGMENT_SECONDS, createCallRecorder, formatCallClock, normalizeCallSegmentSeconds } from '../src/call-recorder.mjs'
+import { createCallPluginHost, findCardSource, normalizeCallPlugins, sourceFileAction, stripLineSuffix } from '../src/call-plugins.mjs'
 import { buildCallNotesHookPayload, normalizeCallNotesHookCommand, runCallNotesHook } from '../src/call-notes-hook.mjs'
 import { createCaptureBridge } from '../src/capture-bridge.mjs'
 import { createEarconPlayer } from '../src/earcon-player.mjs'
@@ -130,6 +131,9 @@ const MACOS_OVERLAY_DIR = path.join(macosConfigHome(), 'overlay')
 const MACOS_OVERLAY_STATE_PATH = path.join(MACOS_OVERLAY_DIR, 'status.json')
 const MACOS_OVERLAY_HELPER = path.join(__dirname, '..', 'scripts', 'macos-voice-overlay')
 const MACOS_SYSTEM_AUDIO_HELPER = path.join(__dirname, '..', 'scripts', 'macos-system-audio-tap')
+const MACOS_CALL_PANEL_HELPER = path.join(__dirname, '..', 'scripts', 'macos-call-panel')
+// How long call plugins get to wrap up when DicTray quits during a call.
+const CALL_PLUGINS_QUIT_GRACE_MS = 5000
 // How long quitting waits for a call's last segments to be transcribed.
 const CALL_NOTES_QUIT_TIMEOUT_MS = 30000
 const MACOS_MENU_POLL_INTERVAL_MS = 500
@@ -365,6 +369,17 @@ let speechEngineSwapInProgress = false
 let preferredInputDeviceId = ''
 // Optional argv run after each call transcript is saved (see call-notes-hook.mjs).
 let callNotesAfterSave = null
+let callNotesPlugins = []
+// Segment length set by hand; 0 uses the default (shorter with plugins).
+let callNotesSegmentSeconds = 0
+// Plugins of the call being recorded, and the host whose cards the panel shows
+// (it outlives the call so the last cards stay readable).
+let callPluginHost = null
+let callPluginEndPromise = null
+let callPanelHost = null
+let callPanelProcess = null
+let callPanelLastState = ''
+let callPanelClosedKeys = null
 let callRecorder = null
 let callNotesState = { phase: 'idle' }
 // The in-flight stopCallNotes(), so quitting can wait for a call already finishing.
@@ -1539,9 +1554,15 @@ async function startCallNotes() {
     return
   }
   const sessionDir = path.join(stateDir || path.join(os.tmpdir(), 'dictray'), 'calls', callSessionDirName())
+  // Plugins follow the call live, so lines must come sooner than every 30 s.
+  const segmentSeconds = callNotesSegmentSeconds ||
+    (callNotesPlugins.length ? CALL_LIVE_SEGMENT_SECONDS : CALL_SEGMENT_SECONDS)
   try {
     await mkdir(sessionDir, { recursive: true })
+    const pluginHost = callNotesPlugins.length ? createCallPluginHostForCall() : null
     callRecorder = createCallRecorder({
+      segmentSeconds,
+      onEntry: (entry) => pluginHost?.sendLine(entry),
       sessionDir,
       ffmpegBin: String(process.env.DICTATION_TRAY_CAPTURE_FFMPEG_BIN || runtimeConfig?.stt?.local?.ffmpegBin || 'ffmpeg').trim() || 'ffmpeg',
       systemAudioHelper: MACOS_SYSTEM_AUDIO_HELPER,
@@ -1559,8 +1580,12 @@ async function startCallNotes() {
         }
       }
     })
-    callRecorder.start()
-    void appendDiagnosticsLog('call-notes-start', { sessionDir })
+    const started = callRecorder.start()
+    if (pluginHost) {
+      callPluginHost = pluginHost
+      pluginHost.start({ sessionDir, startedAt: started.startedAt })
+    }
+    void appendDiagnosticsLog('call-notes-start', { sessionDir, segmentSeconds, plugins: callNotesPlugins.length })
     showNotification(APP_NAME, 'Recording this call. Let the other participants know.')
   } catch (error) {
     callRecorder = null
@@ -1600,6 +1625,7 @@ async function finishCallNotes() {
   }
   try {
     const result = await recorder.stop()
+    endCallPlugins(result)
     clipboard.writeText(result.markdown)
     void appendDiagnosticsLog('call-notes-saved', {
       transcriptPath: result.transcriptPath,
@@ -1617,6 +1643,7 @@ async function finishCallNotes() {
     }
     return result
   } catch (error) {
+    endCallPlugins(null)
     console.error('[dictray] Call notes failed to finish:', error?.message || error)
     showNotification(APP_NAME, `Call notes could not be saved: ${compactText(error?.message || String(error), 120)}`)
     return null
@@ -1656,6 +1683,175 @@ async function finishCallNotesForQuit() {
     stopCallNotes(),
     new Promise((resolve) => setTimeout(resolve, CALL_NOTES_QUIT_TIMEOUT_MS))
   ])
+  // The transcript did not finish in time: tell the plugins anyway.
+  endCallPlugins(null, { graceMs: CALL_PLUGINS_QUIT_GRACE_MS })
+  await callPluginEndPromise
+}
+
+function createCallPluginHostForCall() {
+  const host = createCallPluginHost({
+    plugins: callNotesPlugins,
+    onPanelChange: (state) => {
+      if (callPanelHost === host) {
+        syncCallPanel(state)
+      }
+    },
+    onPluginExit: ({ name, expected, code, signal, message }) => {
+      void appendDiagnosticsLog('call-plugin-exit', { name, expected, code, signal })
+      if (!expected) {
+        const detail = message || (signal ? `stopped by ${signal}` : `exited with code ${code}`)
+        console.error(`[dictray] Call plugin ${name} stopped: ${detail}`)
+        showNotification(APP_NAME, `Call plugin "${name}" stopped: ${compactText(detail, 100)}`)
+      }
+    },
+    log: (line) => console.error(`[dictray] Call plugin ${line}`)
+  })
+  // A new call takes the panel over; the previous call's cards are cleared.
+  callPanelHost = host
+  callPanelClosedKeys = null
+  syncCallPanel(host.panelState())
+  return host
+}
+
+// Tells the plugins the call ended. Not awaited by the caller: a plugin may
+// take its time to wrap up while the transcript is already handled.
+function endCallPlugins(result, { graceMs } = {}) {
+  const host = callPluginHost
+  if (!host) {
+    return
+  }
+  callPluginHost = null
+  // Quitting cannot wait for plugins as long as a normal end does.
+  if (!graceMs && isQuitting) {
+    graceMs = CALL_PLUGINS_QUIT_GRACE_MS
+  }
+  const durationSeconds = result?.startedAt && result?.stoppedAt ? (result.stoppedAt - result.startedAt) / 1000 : 0
+  callPluginEndPromise = host.end(
+    { durationSeconds, transcriptPath: result?.transcriptPath || '' },
+    graceMs ? { graceMs } : {}
+  ).catch((error) => {
+    console.error('[dictray] Call plugins failed to end:', error?.message || error)
+  })
+}
+
+// The floating panel. It opens on the first card, stays hidden from screen
+// sharing, and reopens after being closed only when a new card arrives.
+function callPanelAvailable() {
+  return process.platform === 'darwin' && existsSync(MACOS_CALL_PANEL_HELPER)
+}
+
+function syncCallPanel(state) {
+  if (!callPanelAvailable()) {
+    return
+  }
+  const keys = state.cards.map((card) => card.key)
+  if (!callPanelProcess) {
+    const hasNewCard = callPanelClosedKeys
+      ? keys.some((key) => !callPanelClosedKeys.has(key))
+      : keys.length > 0
+    if (!hasNewCard) {
+      return
+    }
+    callPanelClosedKeys = null
+    startCallPanel()
+  }
+  const line = JSON.stringify({
+    type: 'state',
+    callActive: Boolean(callPluginHost && callPluginHost === callPanelHost),
+    ...state
+  })
+  if (line === callPanelLastState) {
+    return
+  }
+  callPanelLastState = line
+  try {
+    callPanelProcess?.stdin?.write(`${line}\n`)
+  } catch {
+    // The helper is gone; the next card starts it again.
+  }
+}
+
+function startCallPanel() {
+  try {
+    const helper = spawn(MACOS_CALL_PANEL_HELPER, [], { stdio: ['pipe', 'pipe', 'pipe'] })
+    callPanelProcess = helper
+    callPanelLastState = ''
+    helper.stdin?.on('error', () => {})
+    helper.on('error', (error) => {
+      console.error('[dictray] Call panel failed:', error?.message || error)
+    })
+    helper.on('close', () => {
+      if (callPanelProcess === helper) {
+        callPanelProcess = null
+        callPanelLastState = ''
+      }
+    })
+    readline.createInterface({ input: helper.stderr }).on('line', (line) => {
+      if (String(line).trim()) {
+        console.error(`[dictray] Call panel: ${line}`)
+      }
+    })
+    readline.createInterface({ input: helper.stdout }).on('line', (line) => {
+      let event = null
+      try {
+        event = JSON.parse(line)
+      } catch {
+        return
+      }
+      handleCallPanelEvent(event)
+    })
+  } catch (error) {
+    callPanelProcess = null
+    console.error('[dictray] Call panel failed to start:', error?.message || error)
+  }
+}
+
+function handleCallPanelEvent(event = {}) {
+  const host = callPanelHost
+  if (event.type === 'action' && host) {
+    host.sendAction(String(event.key || ''), String(event.action || ''))
+  } else if (event.type === 'dismiss' && host) {
+    host.dismiss(String(event.key || ''))
+  } else if (event.type === 'open' && host) {
+    const source = findCardSource(host.panelState().cards, String(event.key || ''), String(event.url || ''))
+    if (source) {
+      void openCallPanelSource(source)
+    }
+  } else if (event.type === 'closed') {
+    callPanelClosedKeys = new Set((host?.panelState().cards || []).map((card) => card.key))
+    stopCallPanel()
+  }
+}
+
+// Web links open in the browser (their scheme was checked when the card came
+// in); files open in their default app, unless they could run something.
+async function openCallPanelSource(source) {
+  if (source.url) {
+    await Promise.resolve(shell.openExternal?.(source.url)).catch(() => {})
+    return
+  }
+  const filePath = stripLineSuffix(source.path)
+  const info = await stat(filePath).catch(() => null)
+  const action = sourceFileAction(filePath, info)
+  if (action === 'open') {
+    await Promise.resolve(shell.openPath?.(filePath)).catch(() => {})
+  } else if (action === 'reveal') {
+    shell.showItemInFolder?.(filePath)
+  }
+}
+
+function stopCallPanel() {
+  const helper = callPanelProcess
+  callPanelProcess = null
+  callPanelLastState = ''
+  if (helper && !helper.killed) {
+    try {
+      helper.stdin?.end()
+      helper.kill()
+    } catch {
+      // Already gone.
+    }
+  }
 }
 
 async function handleExternalMenuCommand(command = {}) {
@@ -2071,6 +2267,7 @@ function stopMacosMenuBarBridge() {
   }
   macosOverlayProcess = null
   macosOverlayEnabled = false
+  stopCallPanel()
   stopWindowsVoiceOverlayBridge()
   macosOverlayLastPayload = ''
   macosMenuBridgeEnabled = false
@@ -4288,6 +4485,22 @@ async function loadTraySettings() {
   }
   preferredInputDeviceId = normalizeInputDeviceId(parsed?.inputDeviceId)
   callNotesAfterSave = normalizeCallNotesHookCommand(parsed?.callNotes?.afterSave)
+  callNotesPlugins = normalizeCallPlugins(parsed?.callNotes?.plugins)
+  callNotesSegmentSeconds = normalizeCallSegmentSeconds(parsed?.callNotes?.segmentSeconds)
+}
+
+function callNotesSettings() {
+  const settings = {}
+  if (callNotesAfterSave) {
+    settings.afterSave = callNotesAfterSave
+  }
+  if (callNotesPlugins.length) {
+    settings.plugins = callNotesPlugins
+  }
+  if (callNotesSegmentSeconds) {
+    settings.segmentSeconds = callNotesSegmentSeconds
+  }
+  return Object.keys(settings).length ? settings : undefined
 }
 
 async function saveTraySettings() {
@@ -4304,7 +4517,7 @@ async function saveTraySettings() {
     shortcutMode,
     promptHotkey: promptTrayHotkey,
     inputDeviceId: preferredInputDeviceId || undefined,
-    callNotes: callNotesAfterSave ? { afterSave: callNotesAfterSave } : undefined
+    callNotes: callNotesSettings()
   })
 }
 

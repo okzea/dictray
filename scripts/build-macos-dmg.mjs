@@ -706,6 +706,10 @@ async function compileSwiftHelpers(appCoreDir, version) {
     {
       source: path.join(rootDir, 'scripts', 'macos-system-audio-tap.swift'),
       output: path.join(scriptsDir, 'macos-system-audio-tap')
+    },
+    {
+      source: path.join(rootDir, 'scripts', 'macos-call-panel.swift'),
+      output: path.join(scriptsDir, 'macos-call-panel')
     }
   ]
 
