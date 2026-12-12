@@ -63,6 +63,7 @@ struct StatePayload: Decodable {
   let phaseLabel: String?
   let dictating: Bool?
   let linked: Bool?
+  let callRecording: Bool?
   let menu: [MenuPayload]?
   let quit: Bool?
 }
@@ -82,6 +83,9 @@ final class StatusMenuController: NSObject, NSApplicationDelegate {
   private var statusIcon: NSImage?
   private var activeStatusIcon: NSImage?
   private var linkedStatusIcon: NSImage?
+  private var recordingStatusIcon: NSImage?
+  private var recordingActiveStatusIcon: NSImage?
+  private var recordingLinkedStatusIcon: NSImage?
 
   init(statePath: String, commandPath: String) {
     self.statePath = statePath
@@ -96,6 +100,13 @@ final class StatusMenuController: NSObject, NSApplicationDelegate {
       logo: loadStatusIcon(named: "dictray-logo-dark.png", template: false, size: NSSize(width: 15, height: 15))
     )
     linkedStatusIcon = makeTintedStatusIcon(statusIcon, color: .systemBlue)
+    let logoBadgeRect = NSRect(x: 10, y: 10, width: 5, height: 5)
+    recordingStatusIcon = makeRecordingStatusIcon(statusIcon, badgeRect: logoBadgeRect)
+    recordingLinkedStatusIcon = makeRecordingStatusIcon(linkedStatusIcon, badgeRect: logoBadgeRect)
+    recordingActiveStatusIcon = makeRecordingStatusIcon(
+      activeStatusIcon,
+      badgeRect: NSRect(x: 11, y: 11.5, width: 5, height: 5)
+    )
     if statusIcon != nil || activeStatusIcon != nil {
       statusItem.length = 26
     }
@@ -139,7 +150,14 @@ final class StatusMenuController: NSObject, NSApplicationDelegate {
   private func render(_ payload: StatePayload) {
     let phase = (payload.phase ?? "idle").trimmingCharacters(in: .whitespacesAndNewlines)
     let dictating = payload.dictating == true || phase != "idle"
-    configureStatusButton(dictating: dictating, linked: payload.linked == true, tooltip: payload.phaseLabel ?? phase)
+    let recording = payload.callRecording == true
+    let tooltip = payload.phaseLabel ?? phase
+    configureStatusButton(
+      dictating: dictating,
+      linked: payload.linked == true,
+      recording: recording,
+      tooltip: recording ? "Recording call - \(tooltip)" : tooltip
+    )
 
     let menu = NSMenu()
     appendMenuItems(payload.menu ?? [], to: menu)
@@ -184,6 +202,41 @@ final class StatusMenuController: NSObject, NSApplicationDelegate {
     return image
   }
 
+  // The icon with a red dot on the D's top-right corner while a call is
+  // recorded. A template base is redrawn in labelColor at draw time, so the D
+  // still follows the light or dark menu bar once the image stops being a template.
+  private func makeRecordingStatusIcon(_ base: NSImage?, badgeRect: NSRect) -> NSImage? {
+    guard let base else {
+      return nil
+    }
+    let tintTemplate = base.isTemplate
+    let image = NSImage(size: base.size, flipped: false) { rect in
+      if tintTemplate {
+        let tinted = NSImage(size: rect.size, flipped: false) { inner in
+          base.draw(in: inner)
+          NSColor.labelColor.set()
+          inner.fill(using: .sourceAtop)
+          return true
+        }
+        tinted.draw(in: rect)
+      } else {
+        base.draw(in: rect)
+      }
+      // Clear a ring around the dot so it reads as a badge, not part of the D.
+      if let context = NSGraphicsContext.current {
+        context.saveGraphicsState()
+        context.compositingOperation = .clear
+        NSBezierPath(ovalIn: badgeRect.insetBy(dx: -1, dy: -1)).fill()
+        context.restoreGraphicsState()
+      }
+      NSColor.systemRed.setFill()
+      NSBezierPath(ovalIn: badgeRect).fill()
+      return true
+    }
+    image.isTemplate = false
+    return image
+  }
+
   private func makeActiveStatusIcon(logo: NSImage?) -> NSImage? {
     guard let logo else {
       return nil
@@ -207,17 +260,18 @@ final class StatusMenuController: NSObject, NSApplicationDelegate {
     return image
   }
 
-  private func configureStatusButton(dictating: Bool, linked: Bool = false, tooltip: String) {
+  private func configureStatusButton(dictating: Bool, linked: Bool = false, recording: Bool = false, tooltip: String) {
     guard let button = statusItem.button else {
       return
     }
 
-    // Recording wins over linked, linked over idle.
+    // Dictating wins over linked, linked over idle. A call being recorded adds
+    // a red dot to whichever of those is shown.
     let icon = dictating
-      ? (activeStatusIcon ?? statusIcon)
+      ? (recording ? recordingActiveStatusIcon : nil) ?? activeStatusIcon ?? statusIcon
       : linked
-        ? (linkedStatusIcon ?? statusIcon)
-        : (statusIcon ?? activeStatusIcon)
+        ? (recording ? recordingLinkedStatusIcon : nil) ?? linkedStatusIcon ?? statusIcon
+        : (recording ? recordingStatusIcon : nil) ?? statusIcon ?? activeStatusIcon
 
     if let icon {
       button.title = ""
@@ -231,7 +285,7 @@ final class StatusMenuController: NSObject, NSApplicationDelegate {
       }
     } else {
       button.image = nil
-      button.title = dictating ? "DicTray REC" : "DicTray"
+      button.title = dictating || recording ? "DicTray REC" : "DicTray"
     }
     button.toolTip = tooltip
   }
