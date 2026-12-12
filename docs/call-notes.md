@@ -135,3 +135,5 @@ Writes one JSON object per line on stdout:
 2. Voice activity detection per segment, to stop invented text on noise.
 3. Linux: record the default sink's `.monitor` source, which the GStreamer
    pipeline already opens for echo cancellation.
+4. Live plugins and a floating panel during the call: see
+   [Call Plugins](call-plugins.md).
