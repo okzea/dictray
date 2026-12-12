@@ -308,22 +308,34 @@ final class CallPanelController: NSObject, NSApplicationDelegate, NSWindowDelega
       content.addArrangedSubview(link)
     }
 
+    // Buttons fill rows no wider than the text and wrap to the next row; a
+    // label too long for a row on its own is truncated.
     let actions = card.actions ?? []
-    if !actions.isEmpty {
-      let row = NSStackView()
-      row.orientation = .horizontal
-      row.spacing = 6
-      for action in actions {
-        let button = ClosureButton(title: action.label ?? action.id) {
-          emit(["type": "action", "key": card.key, "action": action.id])
-        }
-        button.bezelStyle = .rounded
-        button.controlSize = .small
-        button.font = NSFont.systemFont(ofSize: 11)
-        button.isEnabled = callActive && card.pending != true
-        row.addArrangedSubview(button)
+    var row: NSStackView?
+    var rowWidth: CGFloat = 0
+    for action in actions {
+      let button = ClosureButton(title: action.label ?? action.id) {
+        emit(["type": "action", "key": card.key, "action": action.id])
       }
-      content.addArrangedSubview(row)
+      button.bezelStyle = .rounded
+      button.controlSize = .small
+      button.font = NSFont.systemFont(ofSize: 11)
+      button.lineBreakMode = .byTruncatingTail
+      button.toolTip = action.label ?? action.id
+      button.isEnabled = callActive && card.pending != true
+      let buttonWidth = min(button.fittingSize.width, textWidth)
+      button.widthAnchor.constraint(lessThanOrEqualToConstant: textWidth).isActive = true
+      if row == nil || rowWidth + 6 + buttonWidth > textWidth {
+        let next = NSStackView()
+        next.orientation = .horizontal
+        next.spacing = 6
+        content.addArrangedSubview(next)
+        row = next
+        rowWidth = buttonWidth
+      } else {
+        rowWidth += 6 + buttonWidth
+      }
+      row?.addArrangedSubview(button)
     }
     return box
   }

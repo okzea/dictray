@@ -194,6 +194,34 @@ test('ending a plugin also ends the subprocesses it started, even one that ignor
   }, 1000)
 })
 
+test('a plugin behind on its input still gets the end', async () => {
+  // Reads nothing for a while, so its input backs up past the limit.
+  const script = `
+    setTimeout(() => {
+      let buffer = ''
+      process.stdin.on('data', (chunk) => {
+        buffer += chunk
+        if (buffer.includes('"type":"end"')) {
+          console.log(JSON.stringify({ type: 'status', text: 'got end' }))
+        }
+      })
+    }, 500)
+  `
+  const statuses = []
+  const host = createCallPluginHost({
+    plugins: [{ name: 'slow-reader', command: [node, '-e', script] }],
+    maxPendingBytes: 1000,
+    onPanelChange: (state) => statuses.push(...state.statuses.map((status) => status.text))
+  })
+  host.start()
+  for (let index = 0; index < 200; index += 1) {
+    host.sendLine({ track: 'them', index, startSeconds: index, text: 'x'.repeat(2000) })
+  }
+  const ending = host.end({}, { graceMs: 3000 })
+  await waitFor(() => statuses.includes('got end'), 3000)
+  await ending
+})
+
 test('hurry() cuts the grace period short', async () => {
   const host = createCallPluginHost({
     plugins: [{ name: 'slow', command: [node, '-e', 'process.stdin.resume(); process.stdin.on("end", () => setInterval(() => {}, 1000))'] }]

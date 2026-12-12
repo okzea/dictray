@@ -258,13 +258,15 @@ export function createCallPluginHost({
     panelChanged()
   }
 
-  function write(name, message) {
+  // Transcript lines are dropped while a plugin is not reading; the messages
+  // it must not miss (an action click, the end) are always queued.
+  function write(name, message, { force = false } = {}) {
     const item = running.get(name)
     if (!item || item.closed || !item.child.stdin || item.child.stdin.destroyed) {
       return false
     }
     const stdin = item.child.stdin
-    if ((stdin.writableLength || 0) > maxPendingBytes) {
+    if (!force && (stdin.writableLength || 0) > maxPendingBytes) {
       if (!item.overflowLogged) {
         item.overflowLogged = true
         log(`${name}: not reading its input, lines are being dropped.`)
@@ -279,9 +281,9 @@ export function createCallPluginHost({
     }
   }
 
-  function broadcast(message) {
+  function broadcast(message, options) {
     for (const name of running.keys()) {
-      write(name, message)
+      write(name, message, options)
     }
   }
 
@@ -368,7 +370,7 @@ export function createCallPluginHost({
     if (!card || card.pending || !card.actions.some((action) => action.id === actionId)) {
       return false
     }
-    if (!write(card.plugin, { type: 'action', card: card.id, action: actionId })) {
+    if (!write(card.plugin, { type: 'action', card: card.id, action: actionId }, { force: true })) {
       return false
     }
     cards.set(key, { ...card, pending: true })
@@ -412,7 +414,10 @@ export function createCallPluginHost({
     if (ended) {
       return
     }
-    broadcast({ type: 'end', durationSeconds: Math.max(0, Math.round(durationSeconds)), transcriptPath: String(transcriptPath || '') })
+    broadcast(
+      { type: 'end', durationSeconds: Math.max(0, Math.round(durationSeconds)), transcriptPath: String(transcriptPath || '') },
+      { force: true }
+    )
     ended = true
     const items = [...running.values()]
     for (const item of items) {
