@@ -375,8 +375,9 @@ let callNotesSegmentSeconds = 0
 // Plugins of the call being recorded, and the host whose cards the panel shows
 // (it outlives the call so the last cards stay readable).
 let callPluginHost = null
-let callPluginEndPromise = null
-let callPluginEndingHost = null
+// Hosts of calls that ended but whose plugins are still wrapping up, with
+// the promise of their end. Several calls can overlap here.
+const callPluginEndings = new Map()
 let callPanelHost = null
 let callPanelProcess = null
 let callPanelLastState = ''
@@ -1694,10 +1695,10 @@ async function finishCallNotesForQuit() {
 // Plugins that ended with a normal call get the quit grace period, not the
 // rest of their 30 s, before they are terminated.
 async function finishCallPluginsForQuit() {
-  const pending = callPluginEndPromise
-  if (!pending) {
+  if (!callPluginEndings.size) {
     return
   }
+  const pending = Promise.all(callPluginEndings.values())
   let timer = null
   await Promise.race([
     pending,
@@ -1706,8 +1707,10 @@ async function finishCallPluginsForQuit() {
     })
   ])
   clearTimeout(timer)
-  callPluginEndingHost?.hurry()
-  await pending
+  for (const host of callPluginEndings.keys()) {
+    host.hurry()
+  }
+  await Promise.all(callPluginEndings.values())
 }
 
 function createCallPluginHostForCall() {
@@ -1743,7 +1746,6 @@ function endCallPlugins(result, { graceMs } = {}) {
     return
   }
   callPluginHost = null
-  callPluginEndingHost = host
   // Show the call as ended now: plugins may take a while to exit.
   if (callPanelHost === host) {
     syncCallPanel(host.panelState())
@@ -1753,12 +1755,15 @@ function endCallPlugins(result, { graceMs } = {}) {
     graceMs = CALL_PLUGINS_QUIT_GRACE_MS
   }
   const durationSeconds = result?.startedAt && result?.stoppedAt ? (result.stoppedAt - result.startedAt) / 1000 : 0
-  callPluginEndPromise = host.end(
+  const ending = host.end(
     { durationSeconds, transcriptPath: result?.transcriptPath || '' },
     graceMs ? { graceMs } : {}
   ).catch((error) => {
     console.error('[dictray] Call plugins failed to end:', error?.message || error)
+  }).finally(() => {
+    callPluginEndings.delete(host)
   })
+  callPluginEndings.set(host, ending)
 }
 
 // The floating panel. It opens on the first card, stays hidden from screen
