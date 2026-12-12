@@ -147,9 +147,9 @@ DicTray log, never to the panel.
   ("Copilot stopped"); the call goes on, and it is not restarted.
 - After `end`, a plugin has 30 s to exit before it is terminated, so it can
   wrap up (save a summary, post a note). Quitting DicTray during a call sends
-  `end` and gives plugins 5 s. Terminating a plugin also ends the processes
-  it started, and DicTray does not wait for a leftover subprocess that keeps
-  the plugin's output open.
+  `end` and gives plugins 5 s, including the ones still wrapping up after a
+  call that already stopped. Processes a plugin started are ended with it,
+  SIGKILL included after 2 s, even when the plugin itself exited first.
 - Each plugin gets its own process and pipes; a slow plugin never holds up the
   recording, the transcript or another plugin. Writes to a plugin whose pipe is
   full are buffered, and lines are dropped past 1 MB, with one log entry.

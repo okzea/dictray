@@ -166,12 +166,12 @@ test('a plugin that ignores the end is terminated after the grace period', async
   assert.ok(Date.now() - started < 3000)
 })
 
-test('ending a plugin also ends the subprocesses it started', { skip: process.platform === 'win32' }, async () => {
+test('ending a plugin also ends the subprocesses it started, even one that ignores SIGTERM', { skip: process.platform === 'win32' }, async () => {
   // The plugin starts a long subprocess that inherits its output, then
   // ignores the end: both must be gone, and end() must not wait for them.
   const script = `
     const { spawn } = require('node:child_process')
-    const sub = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'inherit' })
+    const sub = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)'], { stdio: 'inherit' })
     console.log(JSON.stringify({ type: 'status', text: String(sub.pid) }))
     process.stdin.resume()
     process.stdin.on('end', () => setInterval(() => {}, 1000))
@@ -183,6 +183,7 @@ test('ending a plugin also ends the subprocesses it started', { skip: process.pl
   const started = Date.now()
   await host.end({}, { graceMs: 100 })
   assert.ok(Date.now() - started < 3000, 'end() waited for the subprocess')
+  // SIGKILL was sent before end() returned; the system reaps it right after.
   await waitFor(() => {
     try {
       process.kill(subPid, 0)
@@ -190,7 +191,19 @@ test('ending a plugin also ends the subprocesses it started', { skip: process.pl
     } catch {
       return true
     }
-  }, 3000)
+  }, 1000)
+})
+
+test('hurry() cuts the grace period short', async () => {
+  const host = createCallPluginHost({
+    plugins: [{ name: 'slow', command: [node, '-e', 'process.stdin.resume(); process.stdin.on("end", () => setInterval(() => {}, 1000))'] }]
+  })
+  host.start()
+  const started = Date.now()
+  const ending = host.end({}, { graceMs: 60000 })
+  setTimeout(() => host.hurry(), 100)
+  await ending
+  assert.ok(Date.now() - started < 5000)
 })
 
 test('only a source the card offers can be opened', () => {

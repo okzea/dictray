@@ -49,6 +49,37 @@ export function killProcessTree(child, signal, { platform = process.platform, sp
 // package manager folders so a bare command name like `node` still resolves.
 const EXTRA_PATH_DIRS = ['/opt/homebrew/bin', '/usr/local/bin']
 
+// Whether a command started by killProcessTree's rules, or anything it
+// started, is still running.
+export function processTreeAlive(child, { platform = process.platform } = {}) {
+  const pid = child?.pid
+  if (!pid) {
+    return false
+  }
+  if (platform === 'win32') {
+    return child.exitCode === null && child.signalCode === null
+  }
+  try {
+    process.kill(-pid, 0)
+    return true
+  } catch (error) {
+    return error?.code === 'EPERM'
+  }
+}
+
+// SIGTERM to the whole tree, then SIGKILL to whatever is left after the
+// grace period, whether or not the command itself has already exited.
+export async function terminateProcessTree(child, { graceMs = KILL_GRACE_MS } = {}) {
+  killProcessTree(child, 'SIGTERM')
+  const deadline = Date.now() + graceMs
+  while (processTreeAlive(child) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+  if (processTreeAlive(child)) {
+    killProcessTree(child, 'SIGKILL')
+  }
+}
+
 export function normalizeCallNotesHookCommand(value) {
   if (!Array.isArray(value)) {
     return null
@@ -135,16 +166,13 @@ export function runCallNotesHook({
       return
     }
 
-    const kill = (signal) => killProcessTree(child, signal)
     const timedOutResult = { ok: false, code: null, message: 'The call notes command took too long and was stopped.' }
     timer = setTimeout(() => {
+      timer = null
       timedOut = true
-      kill('SIGTERM')
-      // A command that ignores SIGTERM must not hold the hook forever.
-      timer = setTimeout(() => {
-        kill('SIGKILL')
-        finish(timedOutResult)
-      }, KILL_GRACE_MS)
+      // The escalation to SIGKILL runs on its own: the command exiting first
+      // must not spare what it started.
+      void terminateProcessTree(child).then(() => finish(timedOutResult))
     }, timeoutMs)
 
     // Keep the tail: the last line is the one reported.

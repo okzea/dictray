@@ -376,6 +376,7 @@ let callNotesSegmentSeconds = 0
 // (it outlives the call so the last cards stay readable).
 let callPluginHost = null
 let callPluginEndPromise = null
+let callPluginEndingHost = null
 let callPanelHost = null
 let callPanelProcess = null
 let callPanelLastState = ''
@@ -1675,6 +1676,8 @@ async function runCallNotesAfterSave(result) {
 
 async function finishCallNotesForQuit() {
   if (!callRecorder) {
+    // The call already stopped, but its plugins may still be wrapping up.
+    await finishCallPluginsForQuit()
     return
   }
   // Recording or already finishing, wait for the same stop. Segments not
@@ -1685,7 +1688,26 @@ async function finishCallNotesForQuit() {
   ])
   // The transcript did not finish in time: tell the plugins anyway.
   endCallPlugins(null, { graceMs: CALL_PLUGINS_QUIT_GRACE_MS })
-  await callPluginEndPromise
+  await finishCallPluginsForQuit()
+}
+
+// Plugins that ended with a normal call get the quit grace period, not the
+// rest of their 30 s, before they are terminated.
+async function finishCallPluginsForQuit() {
+  const pending = callPluginEndPromise
+  if (!pending) {
+    return
+  }
+  let timer = null
+  await Promise.race([
+    pending,
+    new Promise((resolve) => {
+      timer = setTimeout(resolve, CALL_PLUGINS_QUIT_GRACE_MS)
+    })
+  ])
+  clearTimeout(timer)
+  callPluginEndingHost?.hurry()
+  await pending
 }
 
 function createCallPluginHostForCall() {
@@ -1721,6 +1743,7 @@ function endCallPlugins(result, { graceMs } = {}) {
     return
   }
   callPluginHost = null
+  callPluginEndingHost = host
   // Show the call as ended now: plugins may take a while to exit.
   if (callPanelHost === host) {
     syncCallPanel(host.panelState())

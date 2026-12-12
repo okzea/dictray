@@ -5,7 +5,7 @@
 import { spawn as nodeSpawn } from 'node:child_process'
 import path from 'node:path'
 import readline from 'node:readline'
-import { hookPathEnv, killProcessTree, PIPE_CLOSE_GRACE_MS } from './call-notes-hook.mjs'
+import { hookPathEnv, PIPE_CLOSE_GRACE_MS, processTreeAlive, terminateProcessTree } from './call-notes-hook.mjs'
 
 export const CALL_PLUGIN_PROTOCOL_VERSION = 1
 // How long a plugin gets after `end` to wrap up before it is terminated.
@@ -385,11 +385,25 @@ export function createCallPluginHost({
   }
 
   async function terminate(item) {
-    const kill = (signal) => killProcessTree(item.child, signal)
-    kill('SIGTERM')
-    const timer = setTimeout(() => kill('SIGKILL'), KILL_GRACE_MS)
-    await item.exited
+    await terminateProcessTree(item.child, { graceMs: KILL_GRACE_MS })
+    let timer = null
+    await Promise.race([
+      item.exited,
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, PIPE_CLOSE_GRACE_MS)
+      })
+    ])
     clearTimeout(timer)
+  }
+
+  // Ends the grace period now (DicTray is quitting): plugins still running
+  // are terminated right away.
+  let hurryEnd = null
+  const hurried = new Promise((resolve) => {
+    hurryEnd = resolve
+  })
+  function hurry() {
+    hurryEnd(true)
   }
 
   // Tells every plugin the call ended, closes their input and waits for them
@@ -414,10 +428,12 @@ export function createCallPluginHost({
         item.exited.then(() => false),
         new Promise((resolve) => {
           timer = setTimeout(() => resolve(true), graceMs)
-        })
+        }),
+        hurried
       ])
       clearTimeout(timer)
-      if (timedOut) {
+      // A plugin that exited may still leave processes behind: they go too.
+      if (timedOut || processTreeAlive(item.child)) {
         await terminate(item)
       }
     }))
@@ -425,5 +441,5 @@ export function createCallPluginHost({
     panelChanged()
   }
 
-  return { start, sendLine, sendAction, dismiss, end, panelState }
+  return { start, sendLine, sendAction, dismiss, end, hurry, panelState }
 }
