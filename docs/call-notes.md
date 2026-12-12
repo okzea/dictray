@@ -15,9 +15,9 @@ Call mode works on macOS from the tray menu.
   Core Audio process tap (macOS 14.2+).
 - While a call records, the menu bar icon carries a red dot on the D's
   top-right corner, on top of the dictating and linked looks.
-- Both tracks are cut into 30 s WAV segments. Each segment is transcribed as
-  soon as it closes, with the same speech-to-text as dictation (this device's
-  model or a paired host), then deleted.
+- Both tracks are cut into 30 s WAV segments (10 s with call plugins). Each
+  segment is transcribed as soon as it closes, with the same speech-to-text
+  as dictation (this device's model or a paired host), then deleted.
 - **Stop Call Notes** waits for the last segments, writes `transcript.md` in
   the call's folder (`<state dir>/calls/<date_time>/`), copies it to the
   clipboard and opens it, or runs the after-save command when one is set
@@ -30,6 +30,8 @@ Call mode works on macOS from the tray menu.
 - If a recorder fails to start or dies, a notification says which side is no
   longer recorded and the menu item says so. With both gone, the call is
   finished and saved.
+- Programs can follow the call live and show cards in a floating panel: see
+  [Call Plugins](call-plugins.md).
 - The logic is in `src/call-recorder.mjs`, tested in
   `tests/call-recorder.test.mjs`; the tray only adds the menu item.
 

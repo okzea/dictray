@@ -18,10 +18,67 @@ export const CALL_NOTES_HOOK_TIMEOUT_MS = 10 * 60 * 1000
 const OUTPUT_LIMIT = 64 * 1024
 // After the timeout, how long a command gets to exit on SIGTERM before SIGKILL.
 const KILL_GRACE_MS = 2000
+// Once a command has exited, how long to wait for its pipes to close. A
+// subprocess it left behind can hold them open forever.
+export const PIPE_CLOSE_GRACE_MS = 1000
+
+// Ends a command and every process it started. On macOS and Linux the command
+// leads its own process group (spawned detached); on Windows taskkill walks
+// the tree.
+export function killProcessTree(child, signal, { platform = process.platform, spawn = nodeSpawn } = {}) {
+  const pid = child?.pid
+  try {
+    if (pid && platform === 'win32') {
+      spawn('taskkill', ['/pid', String(pid), '/t', '/f'], { stdio: 'ignore', windowsHide: true }).on?.('error', () => {})
+    } else if (pid) {
+      process.kill(-pid, signal)
+    } else {
+      child?.kill?.(signal)
+    }
+  } catch {
+    // The group is gone; make sure the command itself is too.
+    try {
+      child?.kill?.(signal)
+    } catch {
+      // Already gone.
+    }
+  }
+}
 
 // Apps started from Finder or launchd get a minimal PATH; add the usual
 // package manager folders so a bare command name like `node` still resolves.
 const EXTRA_PATH_DIRS = ['/opt/homebrew/bin', '/usr/local/bin']
+
+// Whether a command started by killProcessTree's rules, or anything it
+// started, is still running.
+export function processTreeAlive(child, { platform = process.platform } = {}) {
+  const pid = child?.pid
+  if (!pid) {
+    return false
+  }
+  if (platform === 'win32') {
+    return child.exitCode === null && child.signalCode === null
+  }
+  try {
+    process.kill(-pid, 0)
+    return true
+  } catch (error) {
+    return error?.code === 'EPERM'
+  }
+}
+
+// SIGTERM to the whole tree, then SIGKILL to whatever is left after the
+// grace period, whether or not the command itself has already exited.
+export async function terminateProcessTree(child, { graceMs = KILL_GRACE_MS } = {}) {
+  killProcessTree(child, 'SIGTERM')
+  const deadline = Date.now() + graceMs
+  while (processTreeAlive(child) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+  if (processTreeAlive(child)) {
+    killProcessTree(child, 'SIGKILL')
+  }
+}
 
 export function normalizeCallNotesHookCommand(value) {
   if (!Array.isArray(value)) {
@@ -99,29 +156,23 @@ export function runCallNotesHook({
     try {
       child = spawn(argv[0], argv.slice(1), {
         stdio: ['pipe', 'pipe', 'pipe'],
-        env: { ...env, PATH: hookPathEnv(env.PATH) }
+        env: { ...env, PATH: hookPathEnv(env.PATH) },
+        // Its own process group, so a timeout also ends what it started.
+        detached: process.platform !== 'win32',
+        windowsHide: true
       })
     } catch (error) {
       finish({ ok: false, code: null, message: String(error?.message || error) })
       return
     }
 
-    const kill = (signal) => {
-      try {
-        child.kill(signal)
-      } catch {
-        // Already gone.
-      }
-    }
     const timedOutResult = { ok: false, code: null, message: 'The call notes command took too long and was stopped.' }
     timer = setTimeout(() => {
+      timer = null
       timedOut = true
-      kill('SIGTERM')
-      // A command that ignores SIGTERM must not hold the hook forever.
-      timer = setTimeout(() => {
-        kill('SIGKILL')
-        finish(timedOutResult)
-      }, KILL_GRACE_MS)
+      // The escalation to SIGKILL runs on its own: the command exiting first
+      // must not spare what it started.
+      void terminateProcessTree(child).then(() => finish(timedOutResult))
     }, timeoutMs)
 
     // Keep the tail: the last line is the one reported.
@@ -136,7 +187,7 @@ export function runCallNotesHook({
     child.on('error', (error) => {
       finish({ ok: false, code: null, message: String(error?.message || error) })
     })
-    child.on('close', (code) => {
+    const settle = (code) => {
       if (timedOut) {
         finish({ ...timedOutResult, code })
         return
@@ -146,6 +197,12 @@ export function runCallNotesHook({
         return
       }
       finish({ ok: false, code, message: lastLine(stderr) || `The call notes command exited with code ${code}.` })
+    }
+    child.on('close', (code) => settle(code))
+    // 'close' also waits for the pipes, which a subprocess the command left
+    // running may keep open: once the command itself exited, move on.
+    child.on('exit', (code) => {
+      setTimeout(() => settle(code), PIPE_CLOSE_GRACE_MS).unref?.()
     })
 
     // A command that ignores stdin closes it early; that is not a failure.

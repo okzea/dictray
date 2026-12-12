@@ -12,6 +12,22 @@ import path from 'node:path'
 import readline from 'node:readline'
 
 export const CALL_SEGMENT_SECONDS = 30
+// With call plugins, lines must reach them within seconds, not half a minute.
+// Shorter segments give the speech-to-text less context, so 10 s is a floor
+// for now; cutting at pauses would allow less (see docs/call-plugins.md).
+export const CALL_LIVE_SEGMENT_SECONDS = 10
+const MIN_SEGMENT_SECONDS = 5
+const MAX_SEGMENT_SECONDS = 120
+
+// `segmentSeconds` from the settings: a whole number of seconds within
+// bounds, or 0 for the default.
+export function normalizeCallSegmentSeconds(value) {
+  const seconds = Math.round(Number(value))
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    return 0
+  }
+  return Math.min(MAX_SEGMENT_SECONDS, Math.max(MIN_SEGMENT_SECONDS, seconds))
+}
 // Segments quieter than this (about -50 dBFS) are skipped: Whisper invents
 // text ("Thank you.") on near-silence.
 export const CALL_MIN_SPEECH_RMS = 0.003
@@ -166,6 +182,9 @@ export function createCallRecorder({
   keepAudio = false,
   transcribe,
   onChange = () => {},
+  // Called with each transcribed entry as soon as it is saved, for live
+  // listeners such as call plugins.
+  onEntry = () => {},
   spawn = nodeSpawn,
   now = Date.now
 }) {
@@ -212,6 +231,20 @@ export function createCallRecorder({
     recordError(message)
   }
 
+  // A Me entry echoing what Them said is not passed on. Only Them entries
+  // already transcribed can be compared, so an echo transcribed before its
+  // Them segment still gets through live; the saved transcript drops it.
+  function emitEntry(entry) {
+    if (entry.track === 'me' && !dropEchoedEntries(entries).includes(entry)) {
+      return
+    }
+    try {
+      onEntry({ ...entry })
+    } catch {
+      // A listener failure must not stop the recording.
+    }
+  }
+
   function enqueueSegment(track, filePath) {
     const index = segmentIndexFromPath(filePath)
     const key = `${track}:${index}`
@@ -234,6 +267,7 @@ export function createCallRecorder({
           const entry = { track, index, startSeconds: index * segmentSeconds, text }
           await appendFile(progressPath, `${JSON.stringify(entry)}\n`, 'utf8')
           entries.push(entry)
+          emitEntry(entry)
         }
       }
       if (!keepAudio) {

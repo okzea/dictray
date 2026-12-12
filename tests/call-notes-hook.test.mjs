@@ -111,3 +111,18 @@ test('runCallNotesHook reports a command that cannot be spawned', async () => {
   assert.equal(outcome.ok, false)
   assert.ok(outcome.message)
 })
+
+test('runCallNotesHook does not wait for a subprocess the command left running', async () => {
+  // The subprocess inherits stdout, so the pipe stays open after the command exits.
+  const script = `
+    const { spawn } = require('node:child_process')
+    const sub = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'inherit' })
+    sub.unref()
+    console.log('Done')
+    process.exit(0)
+  `
+  const started = Date.now()
+  const outcome = await runCallNotesHook({ command: [node, '-e', script], payload: {} })
+  assert.ok(Date.now() - started < 5000, 'waited for the subprocess')
+  assert.deepEqual(outcome, { ok: true, code: 0, message: 'Done' })
+})
