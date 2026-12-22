@@ -69,11 +69,11 @@ export function buildWavFile(pcm, { sampleRate = 16000, channels = 1 } = {}) {
 
 /**
  * Turns the recorder's 16-bit little-endian mono PCM into input levels for the
- * overlay waveform: one 0..1 value per window of windowSamples samples (100 ms
+ * overlay waveform: one 0..1 value per window of windowSamples samples (50 ms
  * at 16 kHz), scaled like the Linux GStreamer level element (RMS amplitude x 8).
  * Chunks may split a sample; the odd byte is carried to the next chunk.
  */
-export function createPcmLevelMeter(onLevel, { windowSamples = 1600 } = {}) {
+export function createPcmLevelMeter(onLevel, { windowSamples = 800 } = {}) {
   let carry = null
   let sumSquares = 0
   let count = 0

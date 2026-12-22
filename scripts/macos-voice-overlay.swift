@@ -33,9 +33,14 @@ final class OverlayView: NSView {
   }
 
   // Waveform: a scrolling history of mic levels drawn as one flat, mirrored
-  // white contour, one sample per poll tick. The frame timer runs only while
-  // the newest sample slides in, so silence and idle cost nothing extra.
-  static let sampleInterval: TimeInterval = 0.08
+  // white contour. Its right end is live: it follows the mic on every poll, and
+  // every sampleInterval its value is committed to the history that scrolls
+  // left. Silence repaints nothing.
+  static let pollInterval: TimeInterval = 0.08
+  static let listeningPollInterval: TimeInterval = 0.033
+  private static let sampleInterval: TimeInterval = 0.08
+  private static let liveEase: CGFloat = 0.65
+  private static let waveTip: CGFloat = 9
   // Row layout: horizontal inner padding and the gap before the waveform.
   private static let padX: CGFloat = 24
   private static let textWaveGap: CGFloat = 16
@@ -60,13 +65,12 @@ final class OverlayView: NSView {
   private static let waveSamples = 30
   private static let wavePitch: CGFloat = 5
   private static let waveSilence: CGFloat = 0.08
-  private static let waveFrameInterval: TimeInterval = 0.04
   private var wave = [CGFloat](repeating: 0, count: OverlayView.waveSamples)
   private var waveHead = 0
   private var waveSampleAt = Date.distantPast
-  private var waveTimer: Timer?
+  private var waveLive: CGFloat = 0
 
-  private var isListening: Bool {
+  var isListening: Bool {
     let phase = (payload.phase ?? "idle").trimmingCharacters(in: .whitespacesAndNewlines)
     return payload.visible == true && (payload.error ?? "").isEmpty && (phase == "listening" || phase == "processing")
   }
@@ -77,8 +81,7 @@ final class OverlayView: NSView {
   }
 
   private func resetWave() {
-    waveTimer?.invalidate()
-    waveTimer = nil
+    waveLive = 0
     wave = [CGFloat](repeating: 0, count: OverlayView.waveSamples)
     waveHead = 0
   }
@@ -87,35 +90,34 @@ final class OverlayView: NSView {
     CGFloat(min(1, max(0, Date().timeIntervalSince(waveSampleAt) / OverlayView.sampleInterval)))
   }
 
-  func pushWaveSample() {
+  private var waveSilent: Bool {
+    waveLive <= OverlayView.waveSilence && !wave.contains(where: { $0 > OverlayView.waveSilence })
+  }
+
+  func stepWave() {
     guard isListening else {
       return
     }
     let level = CGFloat(min(1, max(0, payload.inputLevel ?? 0)))
     // Perceptual lift: quiet speech should still move the contour.
-    let sample = pow(level, 0.7)
-    if sample <= OverlayView.waveSilence && !wave.contains(where: { $0 > OverlayView.waveSilence }) {
+    let target = pow(level, 0.7)
+    if target <= OverlayView.waveSilence && waveSilent {
       // A flat line scrolling into a flat line changes no pixel.
       return
     }
-    wave[waveHead] = sample
-    waveHead = (waveHead + 1) % OverlayView.waveSamples
-    waveSampleAt = Date()
-    if waveTimer == nil {
-      waveTimer = Timer.scheduledTimer(withTimeInterval: OverlayView.waveFrameInterval, repeats: true) { [weak self] _ in
-        self?.stepWave()
-      }
+    waveLive += (target - waveLive) * OverlayView.liveEase
+    let now = Date()
+    let elapsed = now.timeIntervalSince(waveSampleAt)
+    if elapsed >= OverlayView.sampleInterval {
+      wave[waveHead] = waveLive
+      waveHead = (waveHead + 1) % OverlayView.waveSamples
+      // Carry the overshoot so the scroll speed stays even; after a pause,
+      // start afresh.
+      waveSampleAt = elapsed < OverlayView.sampleInterval * 2
+        ? waveSampleAt.addingTimeInterval(OverlayView.sampleInterval)
+        : now
     }
     setNeedsDisplay(waveRect)
-  }
-
-  private func stepWave() {
-    setNeedsDisplay(waveRect)
-    // Stop once the newest sample has slid in; the next sample restarts it.
-    if waveProgress >= 1 {
-      waveTimer?.invalidate()
-      waveTimer = nil
-    }
   }
 
   /// One filled, mirrored contour through the level history: a smooth curve
@@ -131,24 +133,36 @@ final class OverlayView: NSView {
     rest.move(to: NSPoint(x: rect.minX, y: mid))
     rest.line(to: NSPoint(x: rect.maxX, y: mid))
     rest.stroke()
-    if !wave.contains(where: { $0 > OverlayView.waveSilence }) {
+    if waveSilent {
       return
     }
 
-    // Newest sample enters at the right edge and slides one pitch left per sample.
-    let slide = (1 - waveProgress) * OverlayView.wavePitch
+    // The live level sits waveTip pt from the right edge, rounding off to the
+    // hairline; committed samples slide left from it, one pitch per sample.
+    let liveX = rect.maxX - OverlayView.waveTip
+    let progress = waveProgress
     let maxHalf = rect.height / 2 - 2
-    let n = OverlayView.waveSamples + 2
+    let n = OverlayView.waveSamples + 3
     var top = [NSPoint]()
     top.reserveCapacity(n)
     for i in 0..<n {
       // Points run left to right; i = 0 and i = n - 1 are the pinned ends.
-      let age = n - 2 - i
-      var value: CGFloat = (i == 0 || i == n - 1) ? 0 : wave[(waveHead - 1 - age + OverlayView.waveSamples * 2) % OverlayView.waveSamples]
+      let age = n - 3 - i
+      var value: CGFloat
+      let x: CGFloat
+      if i == n - 1 {
+        value = 0
+        x = rect.maxX
+      } else if i == n - 2 {
+        value = waveLive
+        x = liveX
+      } else {
+        value = i == 0 ? 0 : wave[(waveHead - 1 - age + OverlayView.waveSamples * 2) % OverlayView.waveSamples]
+        x = liveX - (CGFloat(age) + progress) * OverlayView.wavePitch
+      }
       if value <= OverlayView.waveSilence {
         value = 0
       }
-      let x = rect.maxX - CGFloat(age) * OverlayView.wavePitch + slide
       top.append(NSPoint(x: x, y: mid + value * maxHalf * OverlayView.edgeTaper(x, in: rect)))
     }
     let bottom = top.reversed().map { NSPoint(x: $0.x, y: mid - ($0.y - mid)) }
@@ -166,15 +180,12 @@ final class OverlayView: NSView {
     NSGraphicsContext.restoreGraphicsState()
   }
 
-  /// Amplitude falloff near the edges: the contour narrows into the hairline
-  /// over the last 22 pt on the left (old samples leaving) and 6 pt on the
-  /// right (new ones entering), instead of being cut by the clip.
+  /// Amplitude falloff on the left: the contour narrows into the hairline over
+  /// the last 22 pt as old samples leave, instead of being cut by the clip. The
+  /// right end is the live level, so nothing may flatten it.
   private static func edgeTaper(_ x: CGFloat, in rect: NSRect) -> CGFloat {
-    func smooth(_ value: CGFloat) -> CGFloat {
-      let t = min(1, max(0, value))
-      return t * t * (3 - 2 * t)
-    }
-    return smooth((x - rect.minX) / 22) * smooth((rect.maxX - x) / 6)
+    let t = min(1, max(0, (x - rect.minX) / 22))
+    return t * t * (3 - 2 * t)
   }
 
   /// Catmull-Rom through the points as cubic Béziers (the same curve as GDI+
@@ -374,9 +385,23 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     panel.orderOut(nil)
     window = panel
     refresh()
-    timer = Timer.scheduledTimer(withTimeInterval: OverlayView.sampleInterval, repeats: true) { [weak self] _ in
-      self?.refresh()
-      self?.overlayView.pushWaveSample()
+    schedulePoll(every: OverlayView.pollInterval)
+  }
+
+  /// While listening the poll also drives the waveform, so it runs at its frame
+  /// rate; otherwise it drops back to the slower state poll.
+  private func schedulePoll(every interval: TimeInterval) {
+    timer?.invalidate()
+    timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+      guard let self = self else {
+        return
+      }
+      self.refresh()
+      self.overlayView.stepWave()
+      let next = self.overlayView.isListening ? OverlayView.listeningPollInterval : OverlayView.pollInterval
+      if next != interval {
+        self.schedulePoll(every: next)
+      }
     }
   }
 

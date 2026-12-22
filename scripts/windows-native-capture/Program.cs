@@ -452,7 +452,8 @@ internal sealed class RecordingSession : IDisposable
         _writer.Write(args.Buffer, 0, args.BytesRecorded);
         _writer.Flush();
         var nowTicks = Environment.TickCount64;
-        if (nowTicks - Interlocked.Read(ref _lastLevelReportTicks) < 90)
+        // One level per 50 ms buffer: the overlay's waveform follows it live.
+        if (nowTicks - Interlocked.Read(ref _lastLevelReportTicks) < 40)
         {
             return;
         }
