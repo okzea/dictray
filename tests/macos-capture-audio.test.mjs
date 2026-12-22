@@ -67,3 +67,24 @@ test('wraps raw PCM in a 16-bit mono WAV header', () => {
   assert.equal(wav.readUInt32LE(40), pcm.length)
   assert.deepEqual(wav.subarray(44), pcm)
 })
+
+test('the level meter reports one scaled RMS level per window, across split chunks', async () => {
+  const { createPcmLevelMeter } = await import('../src/macos-capture-audio.mjs')
+  const levels = []
+  const push = createPcmLevelMeter((level) => levels.push(level), { windowSamples: 4 })
+  const pcm = Buffer.alloc(16)
+  // Window 1: constant amplitude 0.05 -> RMS 0.05 -> level 0.4.
+  for (let i = 0; i < 4; i += 1) pcm.writeInt16LE(Math.round(0.05 * 32768), i * 2)
+  // Window 2: silence -> level 0.
+  push(pcm.subarray(0, 3))
+  push(pcm.subarray(3, 11))
+  push(pcm.subarray(11))
+  assert.equal(levels.length, 2)
+  assert.ok(Math.abs(levels[0] - 0.4) < 0.001)
+  assert.equal(levels[1], 0)
+
+  const loud = Buffer.alloc(8)
+  for (let i = 0; i < 4; i += 1) loud.writeInt16LE(32767, i * 2)
+  push(loud)
+  assert.equal(levels[2], 1)
+})

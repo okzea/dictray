@@ -221,9 +221,9 @@ const HOTKEY_BRIDGE_MAX_RESTARTS = 20
 // permission granted later in System Settings is still picked up.
 const HOTKEY_BRIDGE_PERMISSION_EXIT_CODE = 2
 const HOTKEY_BRIDGE_PERMISSION_RETRY_MS = 30000
-const VOICE_OVERLAY_WIDTH = 292
-const VOICE_OVERLAY_HEIGHT = 78
-const VOICE_OVERLAY_MARGIN = 18
+const VOICE_OVERLAY_WIDTH = 316
+const VOICE_OVERLAY_HEIGHT = 52
+const VOICE_OVERLAY_MARGIN = 28
 const VOLUME_DUCK_DELAY_MS = 260
 const LOCAL_DUCK_HOLDER = 'local'
 const REMOTE_DUCK_HOLDER_PREFIX = 'remote:'
@@ -3114,7 +3114,9 @@ async function cancelDictationCapture(reason = 'Dictation was cancelled.') {
       targetBounds: null,
       targetElementBounds: null,
       note: String(reason || 'Dictation was cancelled.'),
-      error: ''
+      error: '',
+      // The overlay helpers shake and dismiss on this instead of a plain fade.
+      cancelled: true
     })
   }
 
@@ -3292,7 +3294,8 @@ function buildVoiceOverlayPayload(state = voiceState) {
     phase: String(state?.phase || 'idle').trim() || 'idle',
     targetWindow: compactText(state?.targetWindow || '', 70),
     note: compactText(state?.note || '', 120),
-    error: compactText(state?.error || '', 120)
+    error: compactText(state?.error || '', 120),
+    cancelled: state?.phase === 'idle' && Boolean(state?.cancelled)
   }
 }
 
@@ -4911,6 +4914,11 @@ function updateVoiceState(patch = {}) {
   voiceState = {
     ...voiceState,
     ...patch
+  }
+  // A cancel stays flagged for the rest of its idle notice; the next turn
+  // clears it.
+  if (voiceState.phase !== 'idle') {
+    voiceState.cancelled = false
   }
   if (voiceState.phase === 'idle' && (String(voiceState.note || '').trim() || String(voiceState.error || '').trim())) {
     scheduleVoiceStateNoticeClear()

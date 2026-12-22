@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import QuartzCore
 import Foundation
 
 struct OverlayBounds: Decodable {
@@ -18,57 +19,212 @@ struct OverlayPayload: Decodable {
   let inputLevel: Double?
   let bounds: OverlayBounds?
   let quit: Bool?
+  let cancelled: Bool?
 }
 
 final class OverlayView: NSView {
-  var payload = OverlayPayload(visible: false, phase: "idle", targetWindow: "", note: "", error: "", inputLevel: 0, bounds: nil, quit: nil) {
+  var payload = OverlayPayload(visible: false, phase: "idle", targetWindow: "", note: "", error: "", inputLevel: 0, bounds: nil, quit: nil, cancelled: nil) {
     didSet {
+      if !isListening {
+        resetWave()
+      }
       needsDisplay = true
     }
   }
 
-  override var isOpaque: Bool {
-    false
+  // Waveform: a scrolling history of mic levels drawn as one flat, mirrored
+  // white contour, one sample per poll tick. The frame timer runs only while
+  // the newest sample slides in, so silence and idle cost nothing extra.
+  static let sampleInterval: TimeInterval = 0.08
+  // Row layout: horizontal inner padding and the gap before the waveform.
+  private static let padX: CGFloat = 24
+  private static let textWaveGap: CGFloat = 16
+  private static let titleX: CGFloat = OverlayView.padX + 20
+  private static let minWidth: CGFloat = 160
+  private static let appNameMax = 28
+  private static let titleAttributes: [NSAttributedString.Key: Any] = [
+    .font: NSFont.boldSystemFont(ofSize: 15),
+    .foregroundColor: NSColor.white
+  ]
+
+  /// Width that fits the status text without truncating it: padding, dot,
+  /// text, and the waveform with its gap while listening.
+  func preferredWidth() -> CGFloat {
+    let text = NSString(string: statusText())
+    var width = OverlayView.titleX + ceil(text.size(withAttributes: OverlayView.titleAttributes).width) + OverlayView.padX
+    if isListening {
+      width += OverlayView.textWaveGap + CGFloat(OverlayView.waveSamples) * OverlayView.wavePitch
+    }
+    return max(OverlayView.minWidth, width)
+  }
+  private static let waveSamples = 30
+  private static let wavePitch: CGFloat = 5
+  private static let waveSilence: CGFloat = 0.08
+  private static let waveFrameInterval: TimeInterval = 0.04
+  private var wave = [CGFloat](repeating: 0, count: OverlayView.waveSamples)
+  private var waveHead = 0
+  private var waveSampleAt = Date.distantPast
+  private var waveTimer: Timer?
+
+  private var isListening: Bool {
+    let phase = (payload.phase ?? "idle").trimmingCharacters(in: .whitespacesAndNewlines)
+    return payload.visible == true && (payload.error ?? "").isEmpty && (phase == "listening" || phase == "processing")
   }
 
-  private func phaseTitle() -> String {
+  private var waveRect: NSRect {
+    let width = CGFloat(OverlayView.waveSamples) * OverlayView.wavePitch
+    return NSRect(x: bounds.width - OverlayView.padX - width, y: bounds.midY - 14, width: width, height: 28)
+  }
+
+  private func resetWave() {
+    waveTimer?.invalidate()
+    waveTimer = nil
+    wave = [CGFloat](repeating: 0, count: OverlayView.waveSamples)
+    waveHead = 0
+  }
+
+  private var waveProgress: CGFloat {
+    CGFloat(min(1, max(0, Date().timeIntervalSince(waveSampleAt) / OverlayView.sampleInterval)))
+  }
+
+  func pushWaveSample() {
+    guard isListening else {
+      return
+    }
+    let level = CGFloat(min(1, max(0, payload.inputLevel ?? 0)))
+    // Perceptual lift: quiet speech should still move the contour.
+    let sample = pow(level, 0.7)
+    if sample <= OverlayView.waveSilence && !wave.contains(where: { $0 > OverlayView.waveSilence }) {
+      // A flat line scrolling into a flat line changes no pixel.
+      return
+    }
+    wave[waveHead] = sample
+    waveHead = (waveHead + 1) % OverlayView.waveSamples
+    waveSampleAt = Date()
+    if waveTimer == nil {
+      waveTimer = Timer.scheduledTimer(withTimeInterval: OverlayView.waveFrameInterval, repeats: true) { [weak self] _ in
+        self?.stepWave()
+      }
+    }
+    setNeedsDisplay(waveRect)
+  }
+
+  private func stepWave() {
+    setNeedsDisplay(waveRect)
+    // Stop once the newest sample has slid in; the next sample restarts it.
+    if waveProgress >= 1 {
+      waveTimer?.invalidate()
+      waveTimer = nil
+    }
+  }
+
+  /// One filled, mirrored contour through the level history: a smooth curve
+  /// along the top, its mirror along the bottom, both pinned to the hairline
+  /// at the ends. Matches the Windows overlay (GDI+ AddCurve, tension 0.5).
+  private func drawWave() {
+    let rect = waveRect
+    let mid = rect.midY
+    // Silence reads as a flat hairline; the contour rises from it only with sound.
+    NSColor(calibratedWhite: 0.28, alpha: 1).setStroke()
+    let rest = NSBezierPath()
+    rest.lineWidth = 1
+    rest.move(to: NSPoint(x: rect.minX, y: mid))
+    rest.line(to: NSPoint(x: rect.maxX, y: mid))
+    rest.stroke()
+    if !wave.contains(where: { $0 > OverlayView.waveSilence }) {
+      return
+    }
+
+    // Newest sample enters at the right edge and slides one pitch left per sample.
+    let slide = (1 - waveProgress) * OverlayView.wavePitch
+    let maxHalf = rect.height / 2 - 2
+    let n = OverlayView.waveSamples + 2
+    var top = [NSPoint]()
+    top.reserveCapacity(n)
+    for i in 0..<n {
+      // Points run left to right; i = 0 and i = n - 1 are the pinned ends.
+      let age = n - 2 - i
+      var value: CGFloat = (i == 0 || i == n - 1) ? 0 : wave[(waveHead - 1 - age + OverlayView.waveSamples * 2) % OverlayView.waveSamples]
+      if value <= OverlayView.waveSilence {
+        value = 0
+      }
+      let x = rect.maxX - CGFloat(age) * OverlayView.wavePitch + slide
+      top.append(NSPoint(x: x, y: mid + value * maxHalf * OverlayView.edgeTaper(x, in: rect)))
+    }
+    let bottom = top.reversed().map { NSPoint(x: $0.x, y: mid - ($0.y - mid)) }
+
+    let path = NSBezierPath()
+    path.move(to: top[0])
+    OverlayView.appendSmoothCurve(through: top, to: path)
+    OverlayView.appendSmoothCurve(through: bottom, to: path)
+    path.close()
+
+    NSGraphicsContext.saveGraphicsState()
+    NSBezierPath(rect: rect).addClip()
+    NSColor(calibratedWhite: 0.93, alpha: 1).setFill()
+    path.fill()
+    NSGraphicsContext.restoreGraphicsState()
+  }
+
+  /// Amplitude falloff near the edges: the contour narrows into the hairline
+  /// over the last 22 pt on the left (old samples leaving) and 6 pt on the
+  /// right (new ones entering), instead of being cut by the clip.
+  private static func edgeTaper(_ x: CGFloat, in rect: NSRect) -> CGFloat {
+    func smooth(_ value: CGFloat) -> CGFloat {
+      let t = min(1, max(0, value))
+      return t * t * (3 - 2 * t)
+    }
+    return smooth((x - rect.minX) / 22) * smooth((rect.maxX - x) / 6)
+  }
+
+  /// Catmull-Rom through the points as cubic Béziers (the same curve as GDI+
+  /// cardinal splines at tension 0.5). The path must already sit at points[0].
+  private static func appendSmoothCurve(through points: [NSPoint], to path: NSBezierPath) {
+    guard points.count > 1 else {
+      return
+    }
+    path.line(to: points[0])
+    for i in 0..<(points.count - 1) {
+      let p0 = points[max(0, i - 1)]
+      let p1 = points[i]
+      let p2 = points[i + 1]
+      let p3 = points[min(points.count - 1, i + 2)]
+      let c1 = NSPoint(x: p1.x + (p2.x - p0.x) / 6, y: p1.y + (p2.y - p0.y) / 6)
+      let c2 = NSPoint(x: p2.x - (p3.x - p1.x) / 6, y: p2.y - (p3.y - p1.y) / 6)
+      path.curve(to: p2, controlPoint1: c1, controlPoint2: c2)
+    }
+  }
+
+  /// The overlay is a single row, so the status line carries everything: an
+  /// error or notice when there is one, the target app while inserting.
+  private func statusText() -> String {
+    let error = (payload.error ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if !error.isEmpty {
+      return compactDetail(error)
+    }
+    let target = (payload.targetWindow ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     switch (payload.phase ?? "idle").trimmingCharacters(in: .whitespacesAndNewlines) {
-    case "processing":
-      return "Listening"
-    case "listening":
+    case "listening", "processing":
       return "Listening"
     case "transcribing":
       return "Transcribing"
     case "rewriting":
       return "Improving Text"
     case "inserting":
-      return "Inserting"
+      return target.isEmpty ? "Inserting" : "Inserting to \(compactDetail(target, limit: OverlayView.appNameMax))"
     case "pending_insert":
-      return "Waiting To Insert"
+      // The note says which window to return to; without it the user has no
+      // way to know what the overlay is waiting for.
+      let note = (payload.note ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      return note.isEmpty ? "Waiting To Insert" : compactDetail(note, limit: 64)
     default:
-      return payload.error?.isEmpty == false || payload.note?.isEmpty == false ? "DicTray" : "Ready"
+      let note = (payload.note ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      return note.isEmpty ? "Ready" : compactDetail(note)
     }
   }
 
-  private func detailText() -> String {
-    let error = (payload.error ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    if !error.isEmpty {
-      return compactDetail(error)
-    }
-    let note = (payload.note ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    if !note.isEmpty {
-      return compactDetail(note)
-    }
-    let target = (payload.targetWindow ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    if !target.isEmpty {
-      return compactDetail(target)
-    }
-    return "Hold the shortcut and speak."
-  }
-
-  private func compactDetail(_ value: String) -> String {
+  private func compactDetail(_ value: String, limit: Int = 48) -> String {
     let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
-    let limit = 34
     if text.count <= limit {
       return text
     }
@@ -79,7 +235,7 @@ final class OverlayView: NSView {
     super.draw(dirtyRect)
 
     let rect = bounds.insetBy(dx: 1, dy: 1)
-    let background = NSBezierPath(roundedRect: rect, xRadius: 16, yRadius: 16)
+    let background = NSBezierPath(roundedRect: rect, xRadius: 14, yRadius: 14)
     NSColor(calibratedWhite: 0.06, alpha: 0.88).setFill()
     background.fill()
     NSColor(calibratedWhite: 1.0, alpha: 0.12).setStroke()
@@ -100,21 +256,27 @@ final class OverlayView: NSView {
       return .systemTeal
     }()
 
-    let dot = NSBezierPath(ovalIn: NSRect(x: 18, y: rect.height - 33, width: 12, height: 12))
+    // Dot, text and the waveform's hairline share the row's centre line.
+    let mid = bounds.midY
+    let dot = NSBezierPath(ovalIn: NSRect(x: OverlayView.padX, y: mid - 6, width: 12, height: 12))
     accent.setFill()
     dot.fill()
 
-    let titleAttributes: [NSAttributedString.Key: Any] = [
-      .font: NSFont.boldSystemFont(ofSize: 15),
-      .foregroundColor: NSColor.white
-    ]
-    let detailAttributes: [NSAttributedString.Key: Any] = [
-      .font: NSFont.systemFont(ofSize: 12),
-      .foregroundColor: NSColor(calibratedWhite: 1, alpha: 0.74)
-    ]
+    let paragraph = NSMutableParagraphStyle()
+    paragraph.lineBreakMode = .byClipping
+    var titleAttributes = OverlayView.titleAttributes
+    titleAttributes[.paragraphStyle] = paragraph
 
-    NSString(string: phaseTitle()).draw(in: NSRect(x: 38, y: rect.height - 37, width: rect.width - 56, height: 20), withAttributes: titleAttributes)
-    NSString(string: detailText()).draw(in: NSRect(x: 18, y: 10, width: rect.width - 36, height: 26), withAttributes: detailAttributes)
+    let listening = isListening
+    let titleX = OverlayView.titleX
+    let title = NSString(string: statusText())
+    let titleSize = title.size(withAttributes: titleAttributes)
+    let titleWidth = max(ceil(titleSize.width), (listening ? waveRect.minX - OverlayView.textWaveGap : bounds.width - OverlayView.padX) - titleX)
+    let titleHeight = ceil(titleSize.height)
+    title.draw(in: NSRect(x: titleX, y: mid - titleHeight / 2, width: titleWidth, height: titleHeight), withAttributes: titleAttributes)
+    if listening {
+      drawWave()
+    }
   }
 }
 
@@ -174,13 +336,20 @@ final class EarconCuePlayer {
 
 final class OverlayController: NSObject, NSApplicationDelegate {
   private let statePath: String
-  private let overlayView = OverlayView(frame: NSRect(x: 0, y: 0, width: 292, height: 78))
+  private let overlayView = OverlayView(frame: NSRect(x: 0, y: 0, width: 316, height: 52))
   private let earconCuePlayer = EarconCuePlayer()
   private var window: NSPanel?
   private var timer: Timer?
   private var lastRenderedState = ""
   private var lastCuePhase = "idle"
   private var lastCueVisible = false
+  private static let riseOffset: CGFloat = 8
+  private var shown = false
+  private var restFrame = NSRect.zero
+  private var pendingHiddenPayload: OverlayPayload?
+  private static let shakeDuration: TimeInterval = 0.26
+  private var shakeTimer: Timer?
+  private var cancelDismissed = false
 
   init(statePath: String) {
     self.statePath = statePath
@@ -190,7 +359,7 @@ final class OverlayController: NSObject, NSApplicationDelegate {
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.accessory)
     let panel = NSPanel(
-      contentRect: NSRect(x: 200, y: 200, width: 292, height: 78),
+      contentRect: NSRect(x: 200, y: 200, width: 316, height: 52),
       styleMask: [.borderless, .nonactivatingPanel],
       backing: .buffered,
       defer: false
@@ -205,8 +374,9 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     panel.orderOut(nil)
     window = panel
     refresh()
-    timer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
+    timer = Timer.scheduledTimer(withTimeInterval: OverlayView.sampleInterval, repeats: true) { [weak self] _ in
       self?.refresh()
+      self?.overlayView.pushWaveSample()
     }
   }
 
@@ -215,8 +385,8 @@ final class OverlayController: NSObject, NSApplicationDelegate {
   }
 
   private func appKitFrame(from bounds: OverlayBounds?) -> NSRect {
-    let width = max(220, bounds?.width ?? 292)
-    let height = max(72, bounds?.height ?? 78)
+    let width = max(220, bounds?.width ?? 316)
+    let height = max(36, bounds?.height ?? 52)
     let topLeftX = bounds?.x ?? 200
     let topLeftY = bounds?.y ?? 200
     let screen = NSScreen.screens.first { screen in
@@ -274,14 +444,131 @@ final class OverlayController: NSObject, NSApplicationDelegate {
       return
     }
 
-    overlayView.payload = payload
-    window?.setFrame(appKitFrame(from: payload.bounds), display: true)
-    syncEarconCue(for: payload)
-    if payload.visible == true {
-      window?.orderFrontRegardless()
-    } else {
-      window?.orderOut(nil)
+    let anchor = appKitFrame(from: payload.bounds)
+    // A cancel shakes the overlay, then fades it out, and keeps it dismissed
+    // for the rest of that idle notice; the next turn clears it.
+    if payload.visible != true || normalizedPhase(payload) != "idle" {
+      // A new turn overrides a cancellation still shaking out, or the end of
+      // that shake would hide the overlay the new turn is showing.
+      cancelDismissed = false
+      if shakeTimer != nil {
+        shakeTimer?.invalidate()
+        shakeTimer = nil
+        window?.setFrameOrigin(restFrame.origin)
+      }
+    } else if payload.cancelled == true && !cancelDismissed {
+      cancelDismissed = true
+      if shown {
+        overlayView.payload = payload
+        restFrame = fitted(anchor)
+        window?.setFrame(restFrame, display: true)
+        startShake()
+      }
     }
+
+    if payload.visible == true && !cancelDismissed {
+      pendingHiddenPayload = nil
+      overlayView.payload = payload
+      setPresence(true, rest: fitted(anchor))
+    } else if shown {
+      if payload.visible == true {
+        overlayView.payload = payload
+      } else {
+        // Keep drawing the last visible state while it fades out; the hidden
+        // payload is applied once the window is gone.
+        pendingHiddenPayload = payload
+      }
+      if shakeTimer == nil {
+        setPresence(false, rest: restFrame)
+      }
+    } else {
+      overlayView.payload = payload
+      restFrame = fitted(anchor)
+    }
+    syncEarconCue(for: payload)
+  }
+
+  /// The tray's bounds are an anchor: the width follows the status text, and
+  /// the overlay stays centred on the anchor.
+  private func fitted(_ anchor: NSRect) -> NSRect {
+    let width = overlayView.preferredWidth()
+    return NSRect(x: anchor.midX - width / 2, y: anchor.minY, width: width, height: anchor.height)
+  }
+
+  /// Decaying horizontal shake (about 3.5 oscillations, ±6 pt), then the
+  /// fade-out. Its timer runs only for the shake.
+  private func startShake() {
+    guard let window else {
+      return
+    }
+    let start = Date()
+    shakeTimer?.invalidate()
+    shakeTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+      guard let self else {
+        timer.invalidate()
+        return
+      }
+      let t = Date().timeIntervalSince(start)
+      if t >= OverlayController.shakeDuration {
+        timer.invalidate()
+        self.shakeTimer = nil
+        window.setFrameOrigin(self.restFrame.origin)
+        if self.cancelDismissed {
+          self.setPresence(false, rest: self.restFrame)
+        }
+        return
+      }
+      let decay = 1 - t / OverlayController.shakeDuration
+      let dx = 6 * decay * sin(2 * Double.pi * 14 * t)
+      window.setFrameOrigin(NSPoint(x: self.restFrame.minX + CGFloat(dx), y: self.restFrame.minY))
+    }
+  }
+
+  /// Show: fade in while rising into place. Hide: fade out while drifting back
+  /// down. AppKit animates the window's alpha and frame from their current
+  /// values, so a show arriving mid-hide reverses without a jump, and nothing
+  /// runs once a transition settles.
+  private func setPresence(_ show: Bool, rest: NSRect) {
+    guard let window else {
+      return
+    }
+    let restChanged = rest != restFrame
+    restFrame = rest
+    if show == shown {
+      if show && restChanged {
+        // Status text changed width: resize smoothly around the same centre.
+        NSAnimationContext.runAnimationGroup { context in
+          context.duration = 0.15
+          context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+          window.animator().setFrame(rest, display: true)
+        }
+      }
+      return
+    }
+    shown = show
+    let lowered = rest.offsetBy(dx: 0, dy: -OverlayController.riseOffset)
+    if show && !window.isVisible {
+      window.alphaValue = 0
+      window.setFrame(lowered, display: false)
+      window.orderFrontRegardless()
+    } else if show {
+      window.orderFrontRegardless()
+    }
+    NSAnimationContext.runAnimationGroup({ context in
+      context.duration = show ? 0.17 : 0.14
+      context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+      window.animator().alphaValue = show ? 1 : 0
+      window.animator().setFrame(show ? rest : lowered, display: true)
+    }, completionHandler: { [weak self] in
+      guard let self, !self.shown else {
+        return
+      }
+      window.orderOut(nil)
+      if let hidden = self.pendingHiddenPayload {
+        self.pendingHiddenPayload = nil
+        self.overlayView.payload = hidden
+      }
+    })
   }
 }
 
