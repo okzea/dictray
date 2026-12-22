@@ -72,6 +72,7 @@ internal sealed class OverlayForm : Form
     // Row layout: horizontal inner padding and the gap before the waveform.
     private const int PadX = 24;
     private const int TextWaveGap = 16;
+    private const int TitleX = PadX + 20;
 
     private const int WsExTransparent = 0x20;
     private const int WsExNoActivate = 0x8000000;
@@ -129,6 +130,19 @@ internal sealed class OverlayForm : Form
     private const double ShakeAmplitude = 6d;
     private const double ShakeHz = 14d;
     private long _shakeStartedAt = -1;
+    private bool _presenceAnimating;
+
+    // Width animation when the status text changes, centred on the anchor.
+    private const int ResizeMs = 150;
+    private const int MinWidth = 160;
+    private const int AppNameMax = 28;
+    private double _width = 316;
+    private double _widthFrom = 316;
+    private int _widthTarget = 316;
+    private long _widthStartedAt;
+    private bool _widthAnimating;
+    private string? _measuredText;
+    private int _measuredTextWidth;
     private bool _cancelDismissed;
 
     // Waveform: a scrolling history of mic levels drawn as one flat, mirrored
@@ -307,15 +321,10 @@ internal sealed class OverlayForm : Form
     private void ApplyPayload()
     {
         _restBounds = ResolveBounds();
+        SetWidthTarget(MeasureWidth());
         if (!_presenceTimer.Enabled)
         {
             PlaceAtPresence();
-        }
-
-        if (Size != _regionSize)
-        {
-            _regionSize = Size;
-            UpdateRegion();
         }
 
         if (!IsListening())
@@ -367,7 +376,7 @@ internal sealed class OverlayForm : Form
 
     private void SetPresenceTarget(bool show)
     {
-        if (show == _presenceShowing && (_presenceTimer.Enabled || _presence == (show ? 1d : 0d)))
+        if (show == _presenceShowing && (_presenceAnimating || _presence == (show ? 1d : 0d)))
         {
             return;
         }
@@ -382,37 +391,97 @@ internal sealed class OverlayForm : Form
         _presenceShowing = show;
         _presenceFrom = _presence;
         _presenceStartedAt = _waveClock.ElapsedMilliseconds;
+        _presenceAnimating = true;
         _presenceTimer.Start();
         StepPresence();
     }
 
+    /// <summary>
+    /// Width follows the status text: padding, dot, the measured text, and the
+    /// waveform with its gap while listening. The text is never truncated.
+    /// </summary>
+    private int MeasureWidth()
+    {
+        var text = StatusText();
+        if (text != _measuredText)
+        {
+            using var g = CreateGraphics();
+            using var format = new StringFormat { FormatFlags = StringFormatFlags.NoWrap };
+            _measuredText = text;
+            _measuredTextWidth = (int)Math.Ceiling(g.MeasureString(text, _titleFont, int.MaxValue, format).Width);
+        }
+        var width = TitleX + _measuredTextWidth + PadX;
+        if (IsListening())
+        {
+            width += TextWaveGap + WaveSamples * (int)WavePitch;
+        }
+        return Math.Max(MinWidth, width);
+    }
+
+    private void SetWidthTarget(int width)
+    {
+        if (width == _widthTarget)
+        {
+            return;
+        }
+        _widthTarget = width;
+        if (_presence <= 0d && !_presenceAnimating)
+        {
+            // Nothing on screen to animate from.
+            _width = width;
+            return;
+        }
+        _widthFrom = _width;
+        _widthStartedAt = _waveClock.ElapsedMilliseconds;
+        _widthAnimating = true;
+        _presenceTimer.Start();
+    }
+
+    /// <summary>One 60 fps tick for every window animation: shake, presence, width.</summary>
     private void StepPresence()
     {
-        if (_shakeStartedAt >= 0)
+        var now = _waveClock.ElapsedMilliseconds;
+        if (_shakeStartedAt >= 0 && now - _shakeStartedAt >= ShakeMs)
         {
-            if (_waveClock.ElapsedMilliseconds - _shakeStartedAt < ShakeMs)
-            {
-                PlaceAtPresence();
-                return;
-            }
             _shakeStartedAt = -1;
             SetPresenceTarget(false);
             return;
         }
 
-        var target = _presenceShowing ? 1d : 0d;
-        // A partial transition takes the matching share of the full duration.
-        var duration = (_presenceShowing ? ShowMs : HideMs) * Math.Abs(target - _presenceFrom);
-        var t = duration <= 0 ? 1d : Math.Clamp((_waveClock.ElapsedMilliseconds - _presenceStartedAt) / duration, 0d, 1d);
-        var eased = 1d - Math.Pow(1d - t, 3d); // ease-out cubic
-        _presence = _presenceFrom + ((target - _presenceFrom) * eased);
-        if (t >= 1d)
+        // While shaking, presence holds; the fade starts when the shake ends.
+        if (_presenceAnimating && _shakeStartedAt < 0)
         {
-            _presence = target;
+            var target = _presenceShowing ? 1d : 0d;
+            // A partial transition takes the matching share of the full duration.
+            var duration = (_presenceShowing ? ShowMs : HideMs) * Math.Abs(target - _presenceFrom);
+            var t = duration <= 0 ? 1d : Math.Clamp((now - _presenceStartedAt) / duration, 0d, 1d);
+            _presence = _presenceFrom + ((target - _presenceFrom) * EaseOut(t));
+            if (t >= 1d)
+            {
+                _presence = target;
+                _presenceAnimating = false;
+            }
+        }
+
+        if (_widthAnimating)
+        {
+            var t = Math.Clamp((now - _widthStartedAt) / (double)ResizeMs, 0d, 1d);
+            _width = _widthFrom + ((_widthTarget - _widthFrom) * EaseOut(t));
+            if (t >= 1d)
+            {
+                _width = _widthTarget;
+                _widthAnimating = false;
+            }
+        }
+
+        if (!_presenceAnimating && !_widthAnimating && _shakeStartedAt < 0)
+        {
             _presenceTimer.Stop();
         }
         PlaceAtPresence();
     }
+
+    private static double EaseOut(double t) => 1d - Math.Pow(1d - t, 3d);
 
     private int ShakeOffset()
     {
@@ -430,10 +499,19 @@ internal sealed class OverlayForm : Form
         // Rises into place while showing and drifts back down while hiding; one
         // offset for both directions keeps a reversal free of jumps.
         var offset = (int)Math.Round((1d - _presence) * RiseOffset);
-        var bounds = _restBounds with { X = _restBounds.X + ShakeOffset(), Y = _restBounds.Y + offset };
+        // Centred on the anchor at whatever width the resize has reached.
+        var width = (int)Math.Round(_width);
+        var x = _restBounds.X + ((_restBounds.Width - width) / 2) + ShakeOffset();
+        var bounds = new Rectangle(x, _restBounds.Y + offset, width, _restBounds.Height);
         if (Bounds != bounds)
         {
             Bounds = bounds;
+        }
+        if (Size != _regionSize)
+        {
+            _regionSize = Size;
+            UpdateRegion();
+            Invalidate();
         }
         var opacity = VisibleOpacity * _presence;
         if (Math.Abs(Opacity - opacity) > 0.001)
@@ -449,6 +527,7 @@ internal sealed class OverlayForm : Form
     /// </summary>
     private Rectangle ResolveBounds()
     {
+        // Anchor only: the helper sizes the width from its own text.
         var width = _payload.Size?.Width > 0 ? _payload.Size!.Width : 316;
         var height = _payload.Size?.Height > 0 ? _payload.Size!.Height : 52;
         var margin = _payload.Margin ?? 28;
@@ -543,7 +622,7 @@ internal sealed class OverlayForm : Form
             case "rewriting":
                 return "Improving Text";
             case "inserting":
-                return target.Length > 0 ? Compact("Inserting to " + target) : "Inserting";
+                return target.Length > 0 ? "Inserting to " + Compact(target, AppNameMax) : "Inserting";
             case "pending_insert":
                 return "Waiting To Insert";
         }
@@ -552,9 +631,8 @@ internal sealed class OverlayForm : Form
         return note.Length > 0 ? Compact(note) : "Ready";
     }
 
-    private static string Compact(string value)
+    private static string Compact(string value, int limit = 48)
     {
-        const int limit = 34;
         var text = value.Trim();
         return text.Length <= limit ? text : text[..(limit - 1)].Trim() + "…";
     }
@@ -617,18 +695,16 @@ internal sealed class OverlayForm : Form
         }
 
         var listening = IsListening();
-        var titleX = PadX + 20;
-        var titleWidth = (listening ? WaveRect().Left - TextWaveGap : Width - PadX) - titleX;
+        var titleWidth = Math.Max(_measuredTextWidth, (listening ? WaveRect().Left - TextWaveGap : Width - PadX) - TitleX);
         using (var titleBrush = new SolidBrush(TitleColor))
         using (var format = new StringFormat
         {
-            Trimming = StringTrimming.EllipsisCharacter,
             FormatFlags = StringFormatFlags.NoWrap,
             LineAlignment = StringAlignment.Center
         })
         {
             // Dot, text and the waveform's hairline share the row's centre line.
-            g.DrawString(StatusText(), _titleFont, titleBrush, new RectangleF(titleX, 0, titleWidth, Height), format);
+            g.DrawString(StatusText(), _titleFont, titleBrush, new RectangleF(TitleX, 0, titleWidth, Height), format);
         }
 
         if (listening)

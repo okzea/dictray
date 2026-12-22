@@ -39,6 +39,24 @@ final class OverlayView: NSView {
   // Row layout: horizontal inner padding and the gap before the waveform.
   private static let padX: CGFloat = 24
   private static let textWaveGap: CGFloat = 16
+  private static let titleX: CGFloat = OverlayView.padX + 20
+  private static let minWidth: CGFloat = 160
+  private static let appNameMax = 28
+  private static let titleAttributes: [NSAttributedString.Key: Any] = [
+    .font: NSFont.boldSystemFont(ofSize: 15),
+    .foregroundColor: NSColor.white
+  ]
+
+  /// Width that fits the status text without truncating it: padding, dot,
+  /// text, and the waveform with its gap while listening.
+  func preferredWidth() -> CGFloat {
+    let text = NSString(string: statusText())
+    var width = OverlayView.titleX + ceil(text.size(withAttributes: OverlayView.titleAttributes).width) + OverlayView.padX
+    if isListening {
+      width += OverlayView.textWaveGap + CGFloat(OverlayView.waveSamples) * OverlayView.wavePitch
+    }
+    return max(OverlayView.minWidth, width)
+  }
   private static let waveSamples = 30
   private static let wavePitch: CGFloat = 5
   private static let waveSilence: CGFloat = 0.08
@@ -193,7 +211,7 @@ final class OverlayView: NSView {
     case "rewriting":
       return "Improving Text"
     case "inserting":
-      return target.isEmpty ? "Inserting" : compactDetail("Inserting to \(target)")
+      return target.isEmpty ? "Inserting" : "Inserting to \(compactDetail(target, limit: OverlayView.appNameMax))"
     case "pending_insert":
       return "Waiting To Insert"
     default:
@@ -202,9 +220,8 @@ final class OverlayView: NSView {
     }
   }
 
-  private func compactDetail(_ value: String) -> String {
+  private func compactDetail(_ value: String, limit: Int = 48) -> String {
     let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
-    let limit = 34
     if text.count <= limit {
       return text
     }
@@ -243,18 +260,16 @@ final class OverlayView: NSView {
     dot.fill()
 
     let paragraph = NSMutableParagraphStyle()
-    paragraph.lineBreakMode = .byTruncatingTail
-    let titleAttributes: [NSAttributedString.Key: Any] = [
-      .font: NSFont.boldSystemFont(ofSize: 15),
-      .foregroundColor: NSColor.white,
-      .paragraphStyle: paragraph
-    ]
+    paragraph.lineBreakMode = .byClipping
+    var titleAttributes = OverlayView.titleAttributes
+    titleAttributes[.paragraphStyle] = paragraph
 
     let listening = isListening
-    let titleX = OverlayView.padX + 20
-    let titleWidth = (listening ? waveRect.minX - OverlayView.textWaveGap : bounds.width - OverlayView.padX) - titleX
+    let titleX = OverlayView.titleX
     let title = NSString(string: statusText())
-    let titleHeight = ceil(title.size(withAttributes: titleAttributes).height)
+    let titleSize = title.size(withAttributes: titleAttributes)
+    let titleWidth = max(ceil(titleSize.width), (listening ? waveRect.minX - OverlayView.textWaveGap : bounds.width - OverlayView.padX) - titleX)
+    let titleHeight = ceil(titleSize.height)
     title.draw(in: NSRect(x: titleX, y: mid - titleHeight / 2, width: titleWidth, height: titleHeight), withAttributes: titleAttributes)
     if listening {
       drawWave()
@@ -426,7 +441,7 @@ final class OverlayController: NSObject, NSApplicationDelegate {
       return
     }
 
-    let rest = appKitFrame(from: payload.bounds)
+    let anchor = appKitFrame(from: payload.bounds)
     // A cancel shakes the overlay, then fades it out, and keeps it dismissed
     // for the rest of that idle notice; the next turn clears it.
     if payload.visible != true || normalizedPhase(payload) != "idle" {
@@ -434,7 +449,9 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     } else if payload.cancelled == true && !cancelDismissed {
       cancelDismissed = true
       if shown {
-        restFrame = rest
+        overlayView.payload = payload
+        restFrame = fitted(anchor)
+        window?.setFrame(restFrame, display: true)
         startShake()
       }
     }
@@ -442,7 +459,7 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     if payload.visible == true && !cancelDismissed {
       pendingHiddenPayload = nil
       overlayView.payload = payload
-      setPresence(true, rest: rest)
+      setPresence(true, rest: fitted(anchor))
     } else if shown {
       if payload.visible == true {
         overlayView.payload = payload
@@ -452,13 +469,20 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         pendingHiddenPayload = payload
       }
       if shakeTimer == nil {
-        setPresence(false, rest: rest)
+        setPresence(false, rest: restFrame)
       }
     } else {
       overlayView.payload = payload
-      restFrame = rest
+      restFrame = fitted(anchor)
     }
     syncEarconCue(for: payload)
+  }
+
+  /// The tray's bounds are an anchor: the width follows the status text, and
+  /// the overlay stays centred on the anchor.
+  private func fitted(_ anchor: NSRect) -> NSRect {
+    let width = overlayView.preferredWidth()
+    return NSRect(x: anchor.midX - width / 2, y: anchor.minY, width: width, height: anchor.height)
   }
 
   /// Decaying horizontal shake (about 3.5 oscillations, ±6 pt), then the
@@ -500,7 +524,12 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     restFrame = rest
     if show == shown {
       if show && restChanged {
-        window.setFrame(rest, display: true)
+        // Status text changed width: resize smoothly around the same centre.
+        NSAnimationContext.runAnimationGroup { context in
+          context.duration = 0.15
+          context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+          window.animator().setFrame(rest, display: true)
+        }
       }
       return
     }
