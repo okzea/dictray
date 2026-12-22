@@ -84,7 +84,6 @@ internal sealed class OverlayForm : Form
     private static readonly Color BackgroundColor = Color.FromArgb(15, 15, 15);
     private static readonly Color BorderColor = Color.FromArgb(31, 255, 255, 255);
     private static readonly Color TitleColor = Color.White;
-    private static readonly Color DetailColor = Color.FromArgb(189, 255, 255, 255);
 
     private static readonly Color AccentRed = Color.FromArgb(255, 59, 48);
     private static readonly Color AccentGreen = Color.FromArgb(52, 199, 89);
@@ -97,7 +96,6 @@ internal sealed class OverlayForm : Form
     private readonly string _statePath;
     private readonly System.Windows.Forms.Timer _pollTimer;
     private readonly Font _titleFont;
-    private readonly Font _detailFont;
 
     private Color _accent = AccentTeal;
     private Color _accentTarget = AccentTeal;
@@ -139,10 +137,9 @@ internal sealed class OverlayForm : Form
         BackColor = BackgroundColor;
         Opacity = 0d;
         DoubleBuffered = true;
-        Size = new Size(292, 78);
+        Size = new Size(292, 44);
 
         _titleFont = new Font("Segoe UI", 15f, FontStyle.Bold, GraphicsUnit.Pixel);
-        _detailFont = new Font("Segoe UI", 12f, FontStyle.Regular, GraphicsUnit.Pixel);
 
         _accentTimer = new System.Windows.Forms.Timer { Interval = 16 };
         _accentTimer.Tick += (_, _) => StepAccent();
@@ -333,7 +330,7 @@ internal sealed class OverlayForm : Form
     private Rectangle ResolveBounds()
     {
         var width = _payload.Size?.Width > 0 ? _payload.Size!.Width : 292;
-        var height = _payload.Size?.Height > 0 ? _payload.Size!.Height : 78;
+        var height = _payload.Size?.Height > 0 ? _payload.Size!.Height : 44;
         var margin = _payload.Margin ?? 18;
 
         Screen screen;
@@ -380,7 +377,7 @@ internal sealed class OverlayForm : Form
 
     private void UpdateRegion()
     {
-        using var path = RoundedRect(new Rectangle(0, 0, Width, Height), 16);
+        using var path = RoundedRect(new Rectangle(0, 0, Width, Height), 14);
         Region?.Dispose();
         Region = new Region(path);
     }
@@ -403,20 +400,11 @@ internal sealed class OverlayForm : Form
         return path;
     }
 
-    private string PhaseTitle() => (_payload.Phase ?? "idle").Trim() switch
-    {
-        "processing" => "Listening",
-        "listening" => "Listening",
-        "transcribing" => "Transcribing",
-        "rewriting" => "Improving Text",
-        "inserting" => "Inserting",
-        "pending_insert" => "Waiting To Insert",
-        _ => !string.IsNullOrWhiteSpace(_payload.Error) || !string.IsNullOrWhiteSpace(_payload.Note)
-            ? "DicTray"
-            : "Ready"
-    };
-
-    private string DetailText()
+    /// <summary>
+    /// The overlay is a single row, so the status line carries everything: an
+    /// error or notice when there is one, the target app while inserting.
+    /// </summary>
+    private string StatusText()
     {
         var error = (_payload.Error ?? "").Trim();
         if (error.Length > 0)
@@ -424,19 +412,24 @@ internal sealed class OverlayForm : Form
             return Compact(error);
         }
 
-        var note = (_payload.Note ?? "").Trim();
-        if (note.Length > 0)
-        {
-            return Compact(note);
-        }
-
         var target = (_payload.TargetWindow ?? "").Trim();
-        if (target.Length > 0)
+        switch ((_payload.Phase ?? "idle").Trim())
         {
-            return Compact(target);
+            case "listening":
+            case "processing":
+                return "Listening";
+            case "transcribing":
+                return "Transcribing";
+            case "rewriting":
+                return "Improving Text";
+            case "inserting":
+                return target.Length > 0 ? Compact("Inserting to " + target) : "Inserting";
+            case "pending_insert":
+                return "Waiting To Insert";
         }
 
-        return "Hold the shortcut and speak.";
+        var note = (_payload.Note ?? "").Trim();
+        return note.Length > 0 ? Compact(note) : "Ready";
     }
 
     private static string Compact(string value)
@@ -491,7 +484,7 @@ internal sealed class OverlayForm : Form
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
         var rect = new Rectangle(0, 0, Width - 1, Height - 1);
-        using (var path = RoundedRect(rect, 16))
+        using (var path = RoundedRect(rect, 14))
         using (var border = new Pen(BorderColor, 1f))
         {
             g.DrawPath(border, path);
@@ -500,26 +493,26 @@ internal sealed class OverlayForm : Form
         var accent = _accent;
         using (var dotBrush = new SolidBrush(accent))
         {
-            g.FillEllipse(dotBrush, 18, 21, 12, 12);
+            g.FillEllipse(dotBrush, 18, (Height - 12) / 2f, 12, 12);
         }
 
         var listening = IsListening();
         var titleWidth = listening ? WaveRect().Left - 46 : Width - 56;
         using (var titleBrush = new SolidBrush(TitleColor))
-        using (var format = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+        using (var format = new StringFormat
         {
-            g.DrawString(PhaseTitle(), _titleFont, titleBrush, new RectangleF(38, 16, titleWidth, 20), format);
+            Trimming = StringTrimming.EllipsisCharacter,
+            FormatFlags = StringFormatFlags.NoWrap,
+            LineAlignment = StringAlignment.Center
+        })
+        {
+            // Dot, text and the waveform's hairline share the row's centre line.
+            g.DrawString(StatusText(), _titleFont, titleBrush, new RectangleF(38, 0, titleWidth, Height), format);
         }
 
         if (listening)
         {
             DrawWave(g);
-        }
-
-        using (var detailBrush = new SolidBrush(DetailColor))
-        using (var format = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
-        {
-            g.DrawString(DetailText(), _detailFont, detailBrush, new RectangleF(18, 42, Width - 36, 26), format);
         }
     }
 
@@ -527,11 +520,11 @@ internal sealed class OverlayForm : Form
         _payload.Visible && string.IsNullOrWhiteSpace(_payload.Error)
         && (_payload.Phase ?? "").Trim() is "listening" or "processing";
 
-    /// <summary>The waveform sits on the title row, right of "Listening".</summary>
+    /// <summary>The waveform sits right of "Listening", centred on the row.</summary>
     private Rectangle WaveRect()
     {
         var width = (int)(WaveSamples * WavePitch);
-        return new Rectangle(Width - 18 - width, 13, width, 28);
+        return new Rectangle(Width - 18 - width, (Height - 28) / 2, width, 28);
     }
 
     private void ResetWave()
@@ -670,7 +663,6 @@ internal sealed class OverlayForm : Form
             _waveRestPen.Dispose();
             _accentTimer.Dispose();
             _titleFont.Dispose();
-            _detailFont.Dispose();
         }
 
         base.Dispose(disposing);

@@ -50,8 +50,7 @@ final class OverlayView: NSView {
 
   private var waveRect: NSRect {
     let width = CGFloat(OverlayView.waveSamples) * OverlayView.wavePitch
-    let rect = bounds.insetBy(dx: 1, dy: 1)
-    return NSRect(x: bounds.width - 18 - width, y: rect.height - 27 - 14, width: width, height: 28)
+    return NSRect(x: bounds.width - 18 - width, y: bounds.midY - 14, width: width, height: 28)
   }
 
   private func resetWave() {
@@ -173,39 +172,29 @@ final class OverlayView: NSView {
     }
   }
 
-  private func phaseTitle() -> String {
+  /// The overlay is a single row, so the status line carries everything: an
+  /// error or notice when there is one, the target app while inserting.
+  private func statusText() -> String {
+    let error = (payload.error ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if !error.isEmpty {
+      return compactDetail(error)
+    }
+    let target = (payload.targetWindow ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     switch (payload.phase ?? "idle").trimmingCharacters(in: .whitespacesAndNewlines) {
-    case "processing":
-      return "Listening"
-    case "listening":
+    case "listening", "processing":
       return "Listening"
     case "transcribing":
       return "Transcribing"
     case "rewriting":
       return "Improving Text"
     case "inserting":
-      return "Inserting"
+      return target.isEmpty ? "Inserting" : compactDetail("Inserting to \(target)")
     case "pending_insert":
       return "Waiting To Insert"
     default:
-      return payload.error?.isEmpty == false || payload.note?.isEmpty == false ? "DicTray" : "Ready"
+      let note = (payload.note ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      return note.isEmpty ? "Ready" : compactDetail(note)
     }
-  }
-
-  private func detailText() -> String {
-    let error = (payload.error ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    if !error.isEmpty {
-      return compactDetail(error)
-    }
-    let note = (payload.note ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    if !note.isEmpty {
-      return compactDetail(note)
-    }
-    let target = (payload.targetWindow ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    if !target.isEmpty {
-      return compactDetail(target)
-    }
-    return "Hold the shortcut and speak."
   }
 
   private func compactDetail(_ value: String) -> String {
@@ -221,7 +210,7 @@ final class OverlayView: NSView {
     super.draw(dirtyRect)
 
     let rect = bounds.insetBy(dx: 1, dy: 1)
-    let background = NSBezierPath(roundedRect: rect, xRadius: 16, yRadius: 16)
+    let background = NSBezierPath(roundedRect: rect, xRadius: 14, yRadius: 14)
     NSColor(calibratedWhite: 0.06, alpha: 0.88).setFill()
     background.fill()
     NSColor(calibratedWhite: 1.0, alpha: 0.12).setStroke()
@@ -242,26 +231,28 @@ final class OverlayView: NSView {
       return .systemTeal
     }()
 
-    let dot = NSBezierPath(ovalIn: NSRect(x: 18, y: rect.height - 33, width: 12, height: 12))
+    // Dot, text and the waveform's hairline share the row's centre line.
+    let mid = bounds.midY
+    let dot = NSBezierPath(ovalIn: NSRect(x: 18, y: mid - 6, width: 12, height: 12))
     accent.setFill()
     dot.fill()
 
+    let paragraph = NSMutableParagraphStyle()
+    paragraph.lineBreakMode = .byTruncatingTail
     let titleAttributes: [NSAttributedString.Key: Any] = [
       .font: NSFont.boldSystemFont(ofSize: 15),
-      .foregroundColor: NSColor.white
-    ]
-    let detailAttributes: [NSAttributedString.Key: Any] = [
-      .font: NSFont.systemFont(ofSize: 12),
-      .foregroundColor: NSColor(calibratedWhite: 1, alpha: 0.74)
+      .foregroundColor: NSColor.white,
+      .paragraphStyle: paragraph
     ]
 
     let listening = isListening
     let titleWidth = listening ? waveRect.minX - 46 : rect.width - 56
-    NSString(string: phaseTitle()).draw(in: NSRect(x: 38, y: rect.height - 37, width: titleWidth, height: 20), withAttributes: titleAttributes)
+    let title = NSString(string: statusText())
+    let titleHeight = ceil(title.size(withAttributes: titleAttributes).height)
+    title.draw(in: NSRect(x: 38, y: mid - titleHeight / 2, width: titleWidth, height: titleHeight), withAttributes: titleAttributes)
     if listening {
       drawWave()
     }
-    NSString(string: detailText()).draw(in: NSRect(x: 18, y: 10, width: rect.width - 36, height: 26), withAttributes: detailAttributes)
   }
 }
 
@@ -321,7 +312,7 @@ final class EarconCuePlayer {
 
 final class OverlayController: NSObject, NSApplicationDelegate {
   private let statePath: String
-  private let overlayView = OverlayView(frame: NSRect(x: 0, y: 0, width: 292, height: 78))
+  private let overlayView = OverlayView(frame: NSRect(x: 0, y: 0, width: 292, height: 44))
   private let earconCuePlayer = EarconCuePlayer()
   private var window: NSPanel?
   private var timer: Timer?
@@ -337,7 +328,7 @@ final class OverlayController: NSObject, NSApplicationDelegate {
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.accessory)
     let panel = NSPanel(
-      contentRect: NSRect(x: 200, y: 200, width: 292, height: 78),
+      contentRect: NSRect(x: 200, y: 200, width: 292, height: 44),
       styleMask: [.borderless, .nonactivatingPanel],
       backing: .buffered,
       defer: false
@@ -364,7 +355,7 @@ final class OverlayController: NSObject, NSApplicationDelegate {
 
   private func appKitFrame(from bounds: OverlayBounds?) -> NSRect {
     let width = max(220, bounds?.width ?? 292)
-    let height = max(72, bounds?.height ?? 78)
+    let height = max(36, bounds?.height ?? 44)
     let topLeftX = bounds?.x ?? 200
     let topLeftY = bounds?.y ?? 200
     let screen = NSScreen.screens.first { screen in
