@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import readline from 'node:readline'
-import { buildWavFile, waitForFirstAudio } from './macos-capture-audio.mjs'
+import { buildWavFile, createPcmLevelMeter, waitForFirstAudio } from './macos-capture-audio.mjs'
 import {
   CAPTURE_COMMAND_CANCEL_RECORDING,
   CAPTURE_COMMAND_CONFIGURE,
@@ -343,8 +343,16 @@ async function startRecording() {
   state.stderr.on('line', (line) => {
     rememberLine(state, line)
   })
+  // Levels drive the overlay waveform; they only count once the recording
+  // is live, so the open-time silence does not flash a level.
+  const meterLevel = createPcmLevelMeter((level) => {
+    if (recordingState === state && !state.stopping && !state.cancelled) {
+      reportInputLevel(level)
+    }
+  })
   processHandle.stdout.on('data', (chunk) => {
     state.pcmChunks.push(chunk)
+    meterLevel(chunk)
   })
   processHandle.on('error', (error) => {
     rememberLine(state, String(error?.message || error))
