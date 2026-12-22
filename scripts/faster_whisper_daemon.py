@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from array import array
 import argparse
 import base64
 import gc
@@ -29,6 +28,7 @@ except Exception:  # pragma: no cover - optional import surface
     ctranslate2 = None
 
 try:
+    import numpy as np
     from faster_whisper import WhisperModel
     from faster_whisper.audio import decode_audio
 except ModuleNotFoundError as error:  # pragma: no cover - optional import surface
@@ -175,15 +175,7 @@ def amplitude_dbfs(amplitude: float) -> float:
 def decode_audio_to_wav(raw_path: Path, wav_path: Path) -> None:
     try:
         audio = decode_audio(str(raw_path), sampling_rate=16000)
-        pcm = array(
-            "h",
-            [
-                -32768 if float(sample) <= -1.0 else max(-32768, min(32767, int(round(float(sample) * 32767.0))))
-                for sample in audio
-            ],
-        )
-        if os.sys.byteorder != "little":
-            pcm.byteswap()
+        pcm = np.clip(np.rint(np.asarray(audio, dtype=np.float64) * 32767.0), -32768, 32767).astype("<i2")
         with wave.open(str(wav_path), "wb") as handle:
             handle.setnchannels(1)
             handle.setsampwidth(2)
@@ -219,11 +211,7 @@ def analyze_and_gain_wav(wav_path: Path) -> dict[str, float | int]:
         params = handle.getparams()
         frames = handle.readframes(handle.getnframes())
 
-    samples = array("h")
-    samples.frombytes(frames)
-    if os.sys.byteorder != "little":
-        samples.byteswap()
-
+    samples = np.frombuffer(frames, dtype="<i2")
     sample_count = len(samples)
     if sample_count <= 0:
         return {
@@ -233,8 +221,10 @@ def analyze_and_gain_wav(wav_path: Path) -> dict[str, float | int]:
             "appliedGainDb": 0.0,
         }
 
-    peak_level = max(abs(int(sample)) for sample in samples)
-    mean_square = sum(int(sample) * int(sample) for sample in samples) / sample_count
+    # Widened first: abs(-32768) and the squares overflow 16 bits.
+    wide = samples.astype(np.float64)
+    peak_level = float(np.abs(wide).max())
+    mean_square = float(np.dot(wide, wide)) / sample_count
     rms_level = math.sqrt(mean_square) if mean_square > 0 else 0.0
     peak_db = amplitude_dbfs(peak_level / 32767.0)
     rms_db = amplitude_dbfs(rms_level / 32767.0)
@@ -252,15 +242,7 @@ def analyze_and_gain_wav(wav_path: Path) -> dict[str, float | int]:
 
     if gain_db > 0.1:
         gain = 10.0 ** (gain_db / 20.0)
-        boosted_samples = array(
-            "h",
-            [
-                max(-32768, min(32767, int(round(int(sample) * gain))))
-                for sample in samples
-            ],
-        )
-        if os.sys.byteorder != "little":
-            boosted_samples.byteswap()
+        boosted_samples = np.clip(np.rint(wide * gain), -32768, 32767).astype("<i2")
         with wave.open(str(wav_path), "wb") as handle:
             handle.setparams(params)
             handle.writeframes(boosted_samples.tobytes())

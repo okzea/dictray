@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, readFileSync, watch as fsWatch, writeFileSync } from 'node:fs'
-import { access, appendFile, mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { access, mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import readline from 'node:readline'
 import { fileURLToPath } from 'node:url'
@@ -11,6 +11,7 @@ import { CALL_LIVE_SEGMENT_SECONDS, CALL_SEGMENT_SECONDS, createCallRecorder, fo
 import { createCallPluginHost, findCardSource, normalizeCallPlugins, sourceFileAction, stripLineSuffix } from '../src/call-plugins.mjs'
 import { buildCallNotesHookPayload, normalizeCallNotesHookCommand, runCallNotesHook } from '../src/call-notes-hook.mjs'
 import { createCaptureBridge } from '../src/capture-bridge.mjs'
+import { createDiagnosticsLog } from '../src/diagnostics-log.mjs'
 import { createEarconPlayer } from '../src/earcon-player.mjs'
 import {
   CONTROL_ERROR_BUSY,
@@ -256,7 +257,7 @@ let legacyRewritePreferencesPath = ''
 let dailyCharacterStatsPath = ''
 let onboardingStatePath = ''
 let outputHistoryPath = ''
-let diagnosticsLogPath = ''
+let diagnosticsLog = null
 let tray = null
 let voiceWindow = null
 let inputSourceWindow = null
@@ -3009,22 +3010,15 @@ function logSttDiagnostic(context, health = latestHealth.stt, force = false) {
 }
 
 async function appendDiagnosticsLog(kind, payload = {}) {
-  if (!diagnosticsLogPath) {
+  if (!diagnosticsLog) {
     return
   }
 
-  const entry = {
+  await diagnosticsLog.append({
     at: new Date().toISOString(),
     kind,
     payload
-  }
-
-  try {
-    await mkdir(path.dirname(diagnosticsLogPath), { recursive: true })
-    await appendFile(diagnosticsLogPath, `${JSON.stringify(entry)}\n`, 'utf8')
-  } catch {
-    // ignore diagnostics logging failures
-  }
+  })
 }
 
 async function saveFailedSubmissionSample(kind, audioBytes, mimeType, metadata = {}) {
@@ -8389,7 +8383,7 @@ function applyStatePaths(config) {
   dailyCharacterStatsPath = path.join(stateDir, 'dictation-tray-daily-character-stats.json')
   onboardingStatePath = path.join(stateDir, 'dictation-tray-onboarding.json')
   outputHistoryPath = path.join(stateDir, 'dictation-tray-output-history.json')
-  diagnosticsLogPath = path.join(stateDir, 'dictation-tray-debug.log')
+  diagnosticsLog = createDiagnosticsLog(path.join(stateDir, 'dictation-tray-debug.log'))
 }
 
 async function replaceSpeechProvider(sttConfig) {
