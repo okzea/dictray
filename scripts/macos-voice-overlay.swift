@@ -213,7 +213,10 @@ final class OverlayView: NSView {
     case "inserting":
       return target.isEmpty ? "Inserting" : "Inserting to \(compactDetail(target, limit: OverlayView.appNameMax))"
     case "pending_insert":
-      return "Waiting To Insert"
+      // The note says which window to return to; without it the user has no
+      // way to know what the overlay is waiting for.
+      let note = (payload.note ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      return note.isEmpty ? "Waiting To Insert" : compactDetail(note, limit: 64)
     default:
       let note = (payload.note ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
       return note.isEmpty ? "Ready" : compactDetail(note)
@@ -445,7 +448,14 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     // A cancel shakes the overlay, then fades it out, and keeps it dismissed
     // for the rest of that idle notice; the next turn clears it.
     if payload.visible != true || normalizedPhase(payload) != "idle" {
+      // A new turn overrides a cancellation still shaking out, or the end of
+      // that shake would hide the overlay the new turn is showing.
       cancelDismissed = false
+      if shakeTimer != nil {
+        shakeTimer?.invalidate()
+        shakeTimer = nil
+        window?.setFrameOrigin(restFrame.origin)
+      }
     } else if payload.cancelled == true && !cancelDismissed {
       cancelDismissed = true
       if shown {
@@ -503,7 +513,9 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         timer.invalidate()
         self.shakeTimer = nil
         window.setFrameOrigin(self.restFrame.origin)
-        self.setPresence(false, rest: self.restFrame)
+        if self.cancelDismissed {
+          self.setPresence(false, rest: self.restFrame)
+        }
         return
       }
       let decay = 1 - t / OverlayController.shakeDuration

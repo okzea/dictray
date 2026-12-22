@@ -338,7 +338,10 @@ internal sealed class OverlayForm : Form
         var phase = (_payload.Phase ?? "idle").Trim();
         if (!_payload.Visible || phase != "idle")
         {
+            // A new turn overrides a cancellation still shaking out, or the end of
+            // that shake would hide the overlay the new turn is showing.
             _cancelDismissed = false;
+            _shakeStartedAt = -1;
         }
         else if (_payload.Cancelled == true && !_cancelDismissed)
         {
@@ -444,7 +447,7 @@ internal sealed class OverlayForm : Form
         if (_shakeStartedAt >= 0 && now - _shakeStartedAt >= ShakeMs)
         {
             _shakeStartedAt = -1;
-            SetPresenceTarget(false);
+            SetPresenceTarget(_payload.Visible && !_cancelDismissed);
             return;
         }
 
@@ -623,11 +626,15 @@ internal sealed class OverlayForm : Form
                 return "Improving Text";
             case "inserting":
                 return target.Length > 0 ? "Inserting to " + Compact(target, AppNameMax) : "Inserting";
-            case "pending_insert":
-                return "Waiting To Insert";
         }
 
         var note = (_payload.Note ?? "").Trim();
+        if ((_payload.Phase ?? "").Trim() == "pending_insert")
+        {
+            // The note says which window to return to; without it the user has no
+            // way to know what the overlay is waiting for.
+            return note.Length > 0 ? Compact(note, 64) : "Waiting To Insert";
+        }
         return note.Length > 0 ? Compact(note) : "Ready";
     }
 
