@@ -569,6 +569,7 @@ internal sealed class OverlayForm : Form
 
         _wave[_waveHead] = sample;
         _waveHead = (_waveHead + 1) % WaveBars;
+        _waveSerial++;
         _waveSampleAt = _waveClock.ElapsedMilliseconds;
         if (!_waveTimer.Enabled)
         {
@@ -591,27 +592,54 @@ internal sealed class OverlayForm : Form
         }
     }
 
+    // Brand palette (okzea lime and sky) plus one warm tone for peaks.
+    private static readonly Color WaveLime = Color.FromArgb(179, 249, 91);
+    private static readonly Color WaveSky = Color.FromArgb(54, 184, 255);
+    private static readonly Color WaveWarm = Color.FromArgb(255, 181, 71);
+
+    // Exploration switch while a direction is chosen: bars | curve | heat | line.
+    private static readonly string WaveStyle =
+        (Environment.GetEnvironmentVariable("DICTRAY_WAVE_STYLE") ?? "curve").Trim().ToLowerInvariant();
+
+    private readonly SolidBrush _limeBrush = new(WaveLime);
+    private readonly Pen _skyPen = new(WaveSky, 4f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+    private readonly Pen _limePen = new(WaveLime, 4f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+    private readonly Pen _warmPen = new(WaveWarm, 4f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+    private readonly Pen _linePen = new(WaveSky, 2f) { LineJoin = LineJoin.Round };
+    private long _waveSerial;
+    private readonly PointF[] _curveTop = new PointF[WaveBars + 2];
+    private readonly PointF[] _curveBottom = new PointF[WaveBars + 2];
+
+    private float WaveAt(int age) => _wave[(_waveHead - 1 - age + (WaveBars * 2)) % WaveBars];
+
     private void DrawWave(Graphics g)
     {
         var rect = WaveRect();
         var mid = rect.Top + (rect.Height / 2f);
-        var maxHalf = (rect.Height - WaveBarWidth) / 2f;
-        // Newest bar enters at the right edge and slides one pitch left over a
+        // Newest sample enters at the right edge and slides one pitch left over a
         // poll interval, so the history scrolls continuously between samples.
         var slide = (1f - WaveProgress()) * WavePitch;
-        // Silence reads as a flat hairline; bars rise from it only with sound.
+        // Silence reads as a flat hairline; the shape rises from it only with sound.
         g.DrawLine(_waveRestPen, rect.Left, mid, rect.Right, mid);
         var state = g.Save();
         g.SetClip(rect);
+        switch (WaveStyle)
+        {
+            case "bars": DrawWaveBars(g, rect, mid, slide); break;
+            case "heat": DrawWaveHeat(g, rect, mid, slide); break;
+            case "line": DrawWaveLine(g, rect, mid, slide); break;
+            default: DrawWaveCurve(g, rect, mid, slide); break;
+        }
+        g.Restore(state);
+    }
+
+    private void DrawWaveBars(Graphics g, Rectangle rect, float mid, float slide)
+    {
+        var maxHalf = (rect.Height - WaveBarWidth) / 2f;
         for (var i = 0; i < WaveBars; i++)
         {
-            // i = 0 is the newest sample.
-            var value = _wave[(_waveHead - 1 - i + (WaveBars * 2)) % WaveBars];
+            var value = WaveAt(i);
             var x = rect.Right - (WaveBarWidth / 2f) - (i * WavePitch) + slide;
-            if (x < rect.Left - WaveBarWidth)
-            {
-                break;
-            }
             if (value <= WaveSilence)
             {
                 continue;
@@ -619,7 +647,81 @@ internal sealed class OverlayForm : Form
             var half = value * maxHalf;
             g.DrawLine(_wavePen, x, mid - half, x, mid + half + 0.01f);
         }
-        g.Restore(state);
+    }
+
+    /// <summary>A single filled, mirrored lime contour through the level history.</summary>
+    private void DrawWaveCurve(Graphics g, Rectangle rect, float mid, float slide)
+    {
+        if (WaveSilent())
+        {
+            return;
+        }
+        var maxHalf = (rect.Height / 2f) - 4f;
+        var n = WaveBars + 2;
+        for (var i = 0; i < n; i++)
+        {
+            // Points run left to right; the two ends are pinned to the hairline.
+            var age = n - 2 - i;
+            var value = i == 0 || i == n - 1 ? 0f : WaveAt(age);
+            if (value <= WaveSilence)
+            {
+                value = 0f;
+            }
+            var x = rect.Right - (age * WavePitch) + slide;
+            var half = value * maxHalf;
+            _curveTop[i] = new PointF(x, mid - half);
+            _curveBottom[n - 1 - i] = new PointF(x, mid + half);
+        }
+        using var path = new GraphicsPath();
+        path.AddCurve(_curveTop, 0.5f);
+        path.AddCurve(_curveBottom, 0.5f);
+        path.CloseFigure();
+        g.FillPath(_limeBrush, path);
+    }
+
+    /// <summary>Wider pill bars coloured by loudness: sky, lime, warm at peaks.</summary>
+    private void DrawWaveHeat(Graphics g, Rectangle rect, float mid, float slide)
+    {
+        const float pitch = 6f;
+        var maxHalf = (rect.Height - 4f) / 2f;
+        var count = (int)(rect.Width / pitch) + 2;
+        for (var i = 0; i < count && i < WaveBars; i++)
+        {
+            var value = WaveAt(i);
+            if (value <= WaveSilence)
+            {
+                continue;
+            }
+            var x = rect.Right - 2f - (i * pitch) + (slide * pitch / WavePitch);
+            var half = value * maxHalf;
+            var pen = value < 0.45f ? _skyPen : value < 0.78f ? _limePen : _warmPen;
+            g.DrawLine(pen, x, mid - half, x, mid + half + 0.01f);
+        }
+    }
+
+    /// <summary>
+    /// A single smooth stroked line that swings above and below the hairline,
+    /// alternating sign per sample, like an oscilloscope trace of the voice.
+    /// </summary>
+    private void DrawWaveLine(Graphics g, Rectangle rect, float mid, float slide)
+    {
+        var maxHalf = (rect.Height / 2f) - 2f;
+        var n = WaveBars + 2;
+        for (var i = 0; i < n; i++)
+        {
+            var age = n - 2 - i;
+            var value = i == 0 ? 0f : WaveAt(Math.Max(0, age));
+            if (value <= WaveSilence)
+            {
+                value = 0f;
+            }
+            // Sign follows the sample's absolute index so it does not flip as the
+            // history scrolls.
+            var sign = ((_waveSerial - age) & 1) == 0 ? -1f : 1f;
+            var x = rect.Right - (age * WavePitch) + slide;
+            _curveTop[i] = new PointF(x, mid + (sign * value * maxHalf));
+        }
+        g.DrawCurve(_linePen, _curveTop, 0.5f);
     }
 
     protected override void Dispose(bool disposing)
@@ -630,6 +732,11 @@ internal sealed class OverlayForm : Form
             _waveTimer.Dispose();
             _wavePen.Dispose();
             _waveRestPen.Dispose();
+            _limeBrush.Dispose();
+            _skyPen.Dispose();
+            _limePen.Dispose();
+            _warmPen.Dispose();
+            _linePen.Dispose();
             _accentTimer.Dispose();
             _titleFont.Dispose();
             _detailFont.Dispose();
