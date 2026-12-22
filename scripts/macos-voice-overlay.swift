@@ -142,18 +142,22 @@ final class OverlayView: NSView {
     let liveX = rect.maxX - OverlayView.waveTip
     let progress = waveProgress
     let maxHalf = rect.height / 2 - 2
-    let n = OverlayView.waveSamples + 3
+    let n = OverlayView.waveSamples + 4
     var top = [NSPoint]()
     top.reserveCapacity(n)
     for i in 0..<n {
       // Points run left to right; i = 0 and i = n - 1 are the pinned ends.
-      let age = n - 3 - i
+      let age = n - 4 - i
       var value: CGFloat
       let x: CGFloat
       if i == n - 1 {
         value = 0
         x = rect.maxX
       } else if i == n - 2 {
+        // A shoulder on the way down makes the end round, not a point.
+        value = waveLive <= OverlayView.waveSilence ? 0 : waveLive * 0.76
+        x = liveX + OverlayView.waveTip * 0.65
+      } else if i == n - 3 {
         value = waveLive
         x = liveX
       } else {

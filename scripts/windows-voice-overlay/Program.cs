@@ -166,8 +166,8 @@ internal sealed class OverlayForm : Form
     private float _waveLive;
     private readonly SolidBrush _waveBrush = new(WaveColor);
     private readonly GraphicsPath _wavePath = new();
-    private readonly PointF[] _curveTop = new PointF[WaveSamples + 3];
-    private readonly PointF[] _curveBottom = new PointF[WaveSamples + 3];
+    private readonly PointF[] _curveTop = new PointF[WaveSamples + 4];
+    private readonly PointF[] _curveBottom = new PointF[WaveSamples + 4];
     private readonly Pen _waveRestPen = new(WaveRestColor, 1f);
 
     public OverlayForm(string statePath)
@@ -833,17 +833,22 @@ internal sealed class OverlayForm : Form
         var liveX = rect.Right - WaveTip;
         var progress = WaveProgress();
         var maxHalf = (rect.Height / 2f) - 2f;
-        const int n = WaveSamples + 3;
+        const int n = WaveSamples + 4;
         for (var i = 0; i < n; i++)
         {
             // Points run left to right; i = 0 and i = n - 1 are the pinned ends.
-            var age = n - 3 - i;
-            var value = i == 0 || i == n - 1 ? 0f : i == n - 2 ? _waveLive : WaveAt(age);
+            var age = n - 4 - i;
+            var value = i == 0 || i == n - 1 ? 0f : i >= n - 3 ? _waveLive : WaveAt(age);
             if (value <= WaveSilence)
             {
                 value = 0f;
             }
-            var x = i == n - 1 ? rect.Right : i == n - 2 ? liveX : liveX - ((age + progress) * WavePitch);
+            if (i == n - 2)
+            {
+                // A shoulder on the way down makes the end round, not a point.
+                value *= 0.76f;
+            }
+            var x = i == n - 1 ? rect.Right : i == n - 2 ? liveX + (WaveTip * 0.65f) : i == n - 3 ? liveX : liveX - ((age + progress) * WavePitch);
             var half = value * maxHalf * EdgeTaper(x, rect);
             _curveTop[i] = new PointF(x, mid - half);
             _curveBottom[n - 1 - i] = new PointF(x, mid + half);
