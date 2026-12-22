@@ -30,16 +30,15 @@ final class OverlayView: NSView {
     }
   }
 
-  // Waveform: a scrolling history of mic levels drawn as flat, mirrored,
-  // round-capped bars, one sample per poll tick. The frame timer runs only
-  // while the newest bar slides in, so silence and idle cost nothing extra.
+  // Waveform: a scrolling history of mic levels drawn as one flat, mirrored
+  // white contour, one sample per poll tick. The frame timer runs only while
+  // the newest sample slides in, so silence and idle cost nothing extra.
   static let sampleInterval: TimeInterval = 0.08
-  private static let waveBars = 30
-  private static let waveBarWidth: CGFloat = 3
+  private static let waveSamples = 30
   private static let wavePitch: CGFloat = 5
   private static let waveSilence: CGFloat = 0.08
   private static let waveFrameInterval: TimeInterval = 0.04
-  private var wave = [CGFloat](repeating: 0, count: OverlayView.waveBars)
+  private var wave = [CGFloat](repeating: 0, count: OverlayView.waveSamples)
   private var waveHead = 0
   private var waveSampleAt = Date.distantPast
   private var waveTimer: Timer?
@@ -50,7 +49,7 @@ final class OverlayView: NSView {
   }
 
   private var waveRect: NSRect {
-    let width = CGFloat(OverlayView.waveBars) * OverlayView.wavePitch
+    let width = CGFloat(OverlayView.waveSamples) * OverlayView.wavePitch
     let rect = bounds.insetBy(dx: 1, dy: 1)
     return NSRect(x: bounds.width - 18 - width, y: rect.height - 27 - 14, width: width, height: 28)
   }
@@ -58,7 +57,7 @@ final class OverlayView: NSView {
   private func resetWave() {
     waveTimer?.invalidate()
     waveTimer = nil
-    wave = [CGFloat](repeating: 0, count: OverlayView.waveBars)
+    wave = [CGFloat](repeating: 0, count: OverlayView.waveSamples)
     waveHead = 0
   }
 
@@ -71,14 +70,14 @@ final class OverlayView: NSView {
       return
     }
     let level = CGFloat(min(1, max(0, payload.inputLevel ?? 0)))
-    // Perceptual lift: quiet speech should still move the bars.
+    // Perceptual lift: quiet speech should still move the contour.
     let sample = pow(level, 0.7)
     if sample <= OverlayView.waveSilence && !wave.contains(where: { $0 > OverlayView.waveSilence }) {
       // A flat line scrolling into a flat line changes no pixel.
       return
     }
     wave[waveHead] = sample
-    waveHead = (waveHead + 1) % OverlayView.waveBars
+    waveHead = (waveHead + 1) % OverlayView.waveSamples
     waveSampleAt = Date()
     if waveTimer == nil {
       waveTimer = Timer.scheduledTimer(withTimeInterval: OverlayView.waveFrameInterval, repeats: true) { [weak self] _ in
@@ -90,49 +89,88 @@ final class OverlayView: NSView {
 
   private func stepWave() {
     setNeedsDisplay(waveRect)
-    // Stop once the newest bar has slid in; the next sample restarts it.
+    // Stop once the newest sample has slid in; the next sample restarts it.
     if waveProgress >= 1 {
       waveTimer?.invalidate()
       waveTimer = nil
     }
   }
 
+  /// One filled, mirrored contour through the level history: a smooth curve
+  /// along the top, its mirror along the bottom, both pinned to the hairline
+  /// at the ends. Matches the Windows overlay (GDI+ AddCurve, tension 0.5).
   private func drawWave() {
     let rect = waveRect
     let mid = rect.midY
-    let maxHalf = (rect.height - OverlayView.waveBarWidth) / 2
-    // Silence reads as a flat hairline; bars rise from it only with sound.
+    // Silence reads as a flat hairline; the contour rises from it only with sound.
     NSColor(calibratedWhite: 0.28, alpha: 1).setStroke()
     let rest = NSBezierPath()
     rest.lineWidth = 1
     rest.move(to: NSPoint(x: rect.minX, y: mid))
     rest.line(to: NSPoint(x: rect.maxX, y: mid))
     rest.stroke()
+    if !wave.contains(where: { $0 > OverlayView.waveSilence }) {
+      return
+    }
+
+    // Newest sample enters at the right edge and slides one pitch left per sample.
+    let slide = (1 - waveProgress) * OverlayView.wavePitch
+    let maxHalf = rect.height / 2 - 2
+    let n = OverlayView.waveSamples + 2
+    var top = [NSPoint]()
+    top.reserveCapacity(n)
+    for i in 0..<n {
+      // Points run left to right; i = 0 and i = n - 1 are the pinned ends.
+      let age = n - 2 - i
+      var value: CGFloat = (i == 0 || i == n - 1) ? 0 : wave[(waveHead - 1 - age + OverlayView.waveSamples * 2) % OverlayView.waveSamples]
+      if value <= OverlayView.waveSilence {
+        value = 0
+      }
+      let x = rect.maxX - CGFloat(age) * OverlayView.wavePitch + slide
+      top.append(NSPoint(x: x, y: mid + value * maxHalf * OverlayView.edgeTaper(x, in: rect)))
+    }
+    let bottom = top.reversed().map { NSPoint(x: $0.x, y: mid - ($0.y - mid)) }
+
+    let path = NSBezierPath()
+    path.move(to: top[0])
+    OverlayView.appendSmoothCurve(through: top, to: path)
+    OverlayView.appendSmoothCurve(through: bottom, to: path)
+    path.close()
 
     NSGraphicsContext.saveGraphicsState()
     NSBezierPath(rect: rect).addClip()
-    NSColor(calibratedWhite: 0.93, alpha: 1).setStroke()
-    let bars = NSBezierPath()
-    bars.lineWidth = OverlayView.waveBarWidth
-    bars.lineCapStyle = .round
-    // Newest bar enters at the right edge and slides one pitch left per sample.
-    let slide = (1 - waveProgress) * OverlayView.wavePitch
-    for i in 0..<OverlayView.waveBars {
-      let value = wave[(waveHead - 1 - i + OverlayView.waveBars * 2) % OverlayView.waveBars]
-      if value <= OverlayView.waveSilence {
-        continue
-      }
-      let x = rect.maxX - OverlayView.waveBarWidth / 2 - CGFloat(i) * OverlayView.wavePitch + slide
-      let half = value * maxHalf
-      bars.move(to: NSPoint(x: x, y: mid - half))
-      bars.line(to: NSPoint(x: x, y: mid + half))
-    }
-    bars.stroke()
+    NSColor(calibratedWhite: 0.93, alpha: 1).setFill()
+    path.fill()
     NSGraphicsContext.restoreGraphicsState()
   }
 
-  override var isOpaque: Bool {
-    false
+  /// Amplitude falloff near the edges: the contour narrows into the hairline
+  /// over the last 22 pt on the left (old samples leaving) and 6 pt on the
+  /// right (new ones entering), instead of being cut by the clip.
+  private static func edgeTaper(_ x: CGFloat, in rect: NSRect) -> CGFloat {
+    func smooth(_ value: CGFloat) -> CGFloat {
+      let t = min(1, max(0, value))
+      return t * t * (3 - 2 * t)
+    }
+    return smooth((x - rect.minX) / 22) * smooth((rect.maxX - x) / 6)
+  }
+
+  /// Catmull-Rom through the points as cubic Béziers (the same curve as GDI+
+  /// cardinal splines at tension 0.5). The path must already sit at points[0].
+  private static func appendSmoothCurve(through points: [NSPoint], to path: NSBezierPath) {
+    guard points.count > 1 else {
+      return
+    }
+    path.line(to: points[0])
+    for i in 0..<(points.count - 1) {
+      let p0 = points[max(0, i - 1)]
+      let p1 = points[i]
+      let p2 = points[i + 1]
+      let p3 = points[min(points.count - 1, i + 2)]
+      let c1 = NSPoint(x: p1.x + (p2.x - p0.x) / 6, y: p1.y + (p2.y - p0.y) / 6)
+      let c2 = NSPoint(x: p2.x - (p3.x - p1.x) / 6, y: p2.y - (p3.y - p1.y) / 6)
+      path.curve(to: p2, controlPoint1: c1, controlPoint2: c2)
+    }
   }
 
   private func phaseTitle() -> String {
