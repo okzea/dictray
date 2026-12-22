@@ -7,7 +7,7 @@ import { LinuxSystemVolumeBridge } from './linux-system-volume.mjs'
 import { MacosSystemVolumeBridge } from './macos-system-volume.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const SYSTEM_VOLUME_HELPER = String(process.env.DICTATION_TRAY_VOLUME_HELPER || '').trim()
+export const SYSTEM_VOLUME_HELPER = String(process.env.DICTATION_TRAY_VOLUME_HELPER || '').trim()
   || resolveBundledHelperExecutable('windows-system-volume', 'WindowsSystemVolume.exe')
   || path.join(
     __dirname,

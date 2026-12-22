@@ -73,8 +73,9 @@ import {
   sttModelNameForPreference,
   sttModelPreferenceOptions
 } from '../src/stt-preferences.mjs'
-import { SystemVolumeBridge } from '../src/system-volume.mjs'
+import { SystemVolumeBridge, SYSTEM_VOLUME_HELPER } from '../src/system-volume.mjs'
 import { VolumeDuckCoordinator } from '../src/volume-ducking.mjs'
+import { AppDuckCoordinator, AppDuckingHelperBridge } from '../src/app-ducking.mjs'
 import { UiAutomationBridge } from '../src/ui-automation.mjs'
 
 const HOST_RUNTIME = await loadHostRuntime()
@@ -131,6 +132,7 @@ const MACOS_OVERLAY_DIR = path.join(macosConfigHome(), 'overlay')
 const MACOS_OVERLAY_STATE_PATH = path.join(MACOS_OVERLAY_DIR, 'status.json')
 const MACOS_OVERLAY_HELPER = path.join(__dirname, '..', 'scripts', 'macos-voice-overlay')
 const MACOS_SYSTEM_AUDIO_HELPER = path.join(__dirname, '..', 'scripts', 'macos-system-audio-tap')
+const MACOS_APP_DUCKING_HELPER = path.join(__dirname, '..', 'scripts', 'macos-app-ducking')
 const MACOS_CALL_PANEL_HELPER = path.join(__dirname, '..', 'scripts', 'macos-call-panel')
 // How long call plugins get to wrap up when DicTray quits during a call.
 const CALL_PLUGINS_QUIT_GRACE_MS = 5000
@@ -7616,7 +7618,8 @@ async function beginCaptureTurn() {
   // Let the start earcon open at full volume and duck partway through it, so the
   // cue reads as a fade rather than arriving already dimmed. The session check
   // inside the duck call makes a late duck a no-op if capture already ended.
-  if (process.platform === 'win32') {
+  // Not needed when the duck leaves our own audio alone.
+  if (process.platform === 'win32' && !volumeDucking?.keepsOwnAudio) {
     setTimeout(() => {
       void duckSystemVolumeForPushToTalk({ sessionId: volumeDuckSession }).catch(() => {})
     }, VOLUME_DUCK_DELAY_MS)
@@ -8792,14 +8795,33 @@ async function bootstrap() {
   }
   await applyRuntimeConfig(await loadConfig(), { loadPersistentState: true })
   systemVolume = new SystemVolumeBridge()
-  volumeDucking = new VolumeDuckCoordinator({
+  const systemVolumeDucking = new VolumeDuckCoordinator({
     bridge: systemVolume,
     baselinePath: stateDir ? path.join(stateDir, 'volume-duck.json') : '',
     logger: (message) => console.log(message)
   })
   if (['win32', 'linux', 'darwin'].includes(process.platform)) {
-    void volumeDucking.recoverAfterCrash().catch(() => null)
+    // Also on Windows, where ducking is now per app: repairs a system volume
+    // left ducked by an older version.
+    void systemVolumeDucking.recoverAfterCrash().catch(() => null)
   }
+  // Windows and macOS duck the other apps, not the system volume, so our own
+  // earcons keep their full level. The system volume stays the fallback.
+  const appDuckingHelper = process.platform === 'win32'
+    ? SYSTEM_VOLUME_HELPER
+    : process.platform === 'darwin' && existsSync(MACOS_APP_DUCKING_HELPER)
+      ? MACOS_APP_DUCKING_HELPER
+      : ''
+  volumeDucking = appDuckingHelper
+    ? new AppDuckCoordinator({
+      bridge: new AppDuckingHelperBridge({
+        helperPath: appDuckingHelper,
+        logger: (message) => console.log(message)
+      }),
+      fallback: systemVolumeDucking,
+      logger: (message) => console.log(message)
+    })
+    : systemVolumeDucking
   await restartNearbyDucking()
   uiAutomation = new UiAutomationBridge()
   earconPlayer = createEarconPlayer({
@@ -8910,6 +8932,7 @@ async function performQuitCleanup() {
     volumeDuckSessionId += 1
     clearNearbyRemoteRestoreTimer()
     await volumeDucking?.releaseAll().catch(() => null)
+    await volumeDucking?.dispose?.().catch(() => null)
   })().finally(() => {
     quitCleanupComplete = true
     quitCleanupPromise = null
