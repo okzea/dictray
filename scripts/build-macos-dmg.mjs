@@ -192,7 +192,7 @@ function plist(version) {
   <key>NSMicrophoneUsageDescription</key>
   <string>DicTray records microphone audio for local speech-to-text dictation.</string>
   <key>NSAudioCaptureUsageDescription</key>
-  <string>DicTray records system audio to transcribe the other side of your calls, on this Mac.</string>
+  <string>DicTray uses system audio to transcribe the other side of your calls and to lower other apps while you dictate, on this Mac.</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>DicTray uses your local network to pair nearby devices for LAN-only ducking.</string>
   <key>NSHighResolutionCapable</key>
@@ -706,6 +706,10 @@ async function compileSwiftHelpers(appCoreDir, version) {
     {
       source: path.join(rootDir, 'scripts', 'macos-system-audio-tap.swift'),
       output: path.join(scriptsDir, 'macos-system-audio-tap')
+    },
+    {
+      source: path.join(rootDir, 'scripts', 'macos-app-ducking.swift'),
+      output: path.join(scriptsDir, 'macos-app-ducking')
     },
     {
       source: path.join(rootDir, 'scripts', 'macos-call-panel.swift'),
