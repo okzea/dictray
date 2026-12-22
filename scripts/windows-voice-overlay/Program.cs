@@ -34,6 +34,7 @@ internal sealed class OverlayPayload
     [JsonPropertyName("targetWindow")] public string? TargetWindow { get; set; }
     [JsonPropertyName("note")] public string? Note { get; set; }
     [JsonPropertyName("error")] public string? Error { get; set; }
+    [JsonPropertyName("cancelled")] public bool? Cancelled { get; set; }
     [JsonPropertyName("inputLevel")] public double? InputLevel { get; set; }
     [JsonPropertyName("bounds")] public OverlayBounds? Bounds { get; set; }
     [JsonPropertyName("windowBounds")] public WindowRect? WindowBounds { get; set; }
@@ -68,6 +69,9 @@ internal sealed class OverlayForm : Form
 {
     private const double VisibleOpacity = 0.88;
     private const int PollMs = 120;
+    // Row layout: horizontal inner padding and the gap before the waveform.
+    private const int PadX = 24;
+    private const int TextWaveGap = 16;
 
     private const int WsExTransparent = 0x20;
     private const int WsExNoActivate = 0x8000000;
@@ -105,6 +109,28 @@ internal sealed class OverlayForm : Form
     private string _lastRaw = "";
     private Size _regionSize = Size.Empty;
 
+    // Show/hide: fade in while rising 8 px into place, fade out while drifting down.
+    // The animation runs on its own 60 fps timer that stops when it settles.
+    // Presence is one value (0 hidden, 1 shown); each transition eases from
+    // wherever presence is now, so a show arriving mid-hide reverses smoothly.
+    private const int ShowMs = 170;
+    private const int HideMs = 140;
+    private const int RiseOffset = 8;
+    private readonly System.Windows.Forms.Timer _presenceTimer;
+    private Rectangle _restBounds;
+    private double _presence;
+    private double _presenceFrom;
+    private bool _presenceShowing;
+    private long _presenceStartedAt;
+
+    // Cancel: a short decaying horizontal shake, then the fade-out. The overlay
+    // stays dismissed for the rest of that idle notice.
+    private const int ShakeMs = 260;
+    private const double ShakeAmplitude = 6d;
+    private const double ShakeHz = 14d;
+    private long _shakeStartedAt = -1;
+    private bool _cancelDismissed;
+
     // Waveform: a scrolling history of mic levels drawn as one flat, mirrored
     // white contour. One sample per poll tick; the frame timer only runs
     // while the newest sample slides in, and silence pushes no sample, so a quiet
@@ -137,12 +163,15 @@ internal sealed class OverlayForm : Form
         BackColor = BackgroundColor;
         Opacity = 0d;
         DoubleBuffered = true;
-        Size = new Size(292, 44);
+        Size = new Size(316, 52);
 
         _titleFont = new Font("Segoe UI", 15f, FontStyle.Bold, GraphicsUnit.Pixel);
 
         _accentTimer = new System.Windows.Forms.Timer { Interval = 16 };
         _accentTimer.Tick += (_, _) => StepAccent();
+
+        _presenceTimer = new System.Windows.Forms.Timer { Interval = 16 };
+        _presenceTimer.Tick += (_, _) => StepPresence();
 
         _waveTimer = new System.Windows.Forms.Timer { Interval = WaveFrameMs };
         _waveTimer.Tick += (_, _) => StepWave();
@@ -262,16 +291,25 @@ internal sealed class OverlayForm : Form
             return;
         }
 
-        _payload = next;
+        if (!next.Visible && (_payload.Visible || _presence > 0d))
+        {
+            // Keep drawing the last visible state while it fades out, instead of
+            // flashing to the idle text for the last few frames.
+            _payload.Visible = false;
+        }
+        else
+        {
+            _payload = next;
+        }
         ApplyPayload();
     }
 
     private void ApplyPayload()
     {
-        var target = ResolveBounds();
-        if (Bounds != target)
+        _restBounds = ResolveBounds();
+        if (!_presenceTimer.Enabled)
         {
-            Bounds = target;
+            PlaceAtPresence();
         }
 
         if (Size != _regionSize)
@@ -288,17 +326,22 @@ internal sealed class OverlayForm : Form
         // Application.Run(form) forces the form visible, so the overlay cannot rely
         // on Visible alone: it would sit on screen from launch until the first
         // dictation. Keep the window alive and drive presence through opacity.
-        var opacity = _payload.Visible ? VisibleOpacity : 0d;
-        if (Math.Abs(Opacity - opacity) > 0.001)
+        var phase = (_payload.Phase ?? "idle").Trim();
+        if (!_payload.Visible || phase != "idle")
         {
-            if (opacity > 0 && IsHandleCreated)
-            {
-                // Re-assert on every appearance: another topmost window activated
-                // since the last dictation can have been raised above the overlay.
-                SetWindowPos(Handle, HwndTopmost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate);
-            }
-            Opacity = opacity;
+            _cancelDismissed = false;
         }
+        else if (_payload.Cancelled == true && !_cancelDismissed)
+        {
+            _cancelDismissed = true;
+            if (_presence > 0d)
+            {
+                // Shake in place; StepPresence starts the fade once it settles.
+                _shakeStartedAt = _waveClock.ElapsedMilliseconds;
+                _presenceTimer.Start();
+            }
+        }
+        SetPresenceTarget(_payload.Visible && !(_cancelDismissed && _shakeStartedAt < 0));
 
         var nextAccent = AccentColor();
         if (nextAccent != _accentTarget)
@@ -322,6 +365,83 @@ internal sealed class OverlayForm : Form
         }
     }
 
+    private void SetPresenceTarget(bool show)
+    {
+        if (show == _presenceShowing && (_presenceTimer.Enabled || _presence == (show ? 1d : 0d)))
+        {
+            return;
+        }
+
+        if (show && _presence <= 0d && IsHandleCreated)
+        {
+            // Re-assert on every appearance: another topmost window activated
+            // since the last dictation can have been raised above the overlay.
+            SetWindowPos(Handle, HwndTopmost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate);
+        }
+
+        _presenceShowing = show;
+        _presenceFrom = _presence;
+        _presenceStartedAt = _waveClock.ElapsedMilliseconds;
+        _presenceTimer.Start();
+        StepPresence();
+    }
+
+    private void StepPresence()
+    {
+        if (_shakeStartedAt >= 0)
+        {
+            if (_waveClock.ElapsedMilliseconds - _shakeStartedAt < ShakeMs)
+            {
+                PlaceAtPresence();
+                return;
+            }
+            _shakeStartedAt = -1;
+            SetPresenceTarget(false);
+            return;
+        }
+
+        var target = _presenceShowing ? 1d : 0d;
+        // A partial transition takes the matching share of the full duration.
+        var duration = (_presenceShowing ? ShowMs : HideMs) * Math.Abs(target - _presenceFrom);
+        var t = duration <= 0 ? 1d : Math.Clamp((_waveClock.ElapsedMilliseconds - _presenceStartedAt) / duration, 0d, 1d);
+        var eased = 1d - Math.Pow(1d - t, 3d); // ease-out cubic
+        _presence = _presenceFrom + ((target - _presenceFrom) * eased);
+        if (t >= 1d)
+        {
+            _presence = target;
+            _presenceTimer.Stop();
+        }
+        PlaceAtPresence();
+    }
+
+    private int ShakeOffset()
+    {
+        if (_shakeStartedAt < 0)
+        {
+            return 0;
+        }
+        var t = (_waveClock.ElapsedMilliseconds - _shakeStartedAt) / 1000d;
+        var decay = 1d - Math.Min(1d, t * 1000d / ShakeMs);
+        return (int)Math.Round(ShakeAmplitude * decay * Math.Sin(2d * Math.PI * ShakeHz * t));
+    }
+
+    private void PlaceAtPresence()
+    {
+        // Rises into place while showing and drifts back down while hiding; one
+        // offset for both directions keeps a reversal free of jumps.
+        var offset = (int)Math.Round((1d - _presence) * RiseOffset);
+        var bounds = _restBounds with { X = _restBounds.X + ShakeOffset(), Y = _restBounds.Y + offset };
+        if (Bounds != bounds)
+        {
+            Bounds = bounds;
+        }
+        var opacity = VisibleOpacity * _presence;
+        if (Math.Abs(Opacity - opacity) > 0.001)
+        {
+            Opacity = opacity;
+        }
+    }
+
     /// <summary>
     /// Places the overlay at the bottom-centre of the screen holding the focused
     /// window. The tray core cannot do this itself: its host-runtime screen shim
@@ -329,9 +449,9 @@ internal sealed class OverlayForm : Form
     /// </summary>
     private Rectangle ResolveBounds()
     {
-        var width = _payload.Size?.Width > 0 ? _payload.Size!.Width : 292;
-        var height = _payload.Size?.Height > 0 ? _payload.Size!.Height : 44;
-        var margin = _payload.Margin ?? 18;
+        var width = _payload.Size?.Width > 0 ? _payload.Size!.Width : 316;
+        var height = _payload.Size?.Height > 0 ? _payload.Size!.Height : 52;
+        var margin = _payload.Margin ?? 28;
 
         Screen screen;
         var win = _payload.WindowBounds;
@@ -493,11 +613,12 @@ internal sealed class OverlayForm : Form
         var accent = _accent;
         using (var dotBrush = new SolidBrush(accent))
         {
-            g.FillEllipse(dotBrush, 18, (Height - 12) / 2f, 12, 12);
+            g.FillEllipse(dotBrush, PadX, (Height - 12) / 2f, 12, 12);
         }
 
         var listening = IsListening();
-        var titleWidth = listening ? WaveRect().Left - 46 : Width - 56;
+        var titleX = PadX + 20;
+        var titleWidth = (listening ? WaveRect().Left - TextWaveGap : Width - PadX) - titleX;
         using (var titleBrush = new SolidBrush(TitleColor))
         using (var format = new StringFormat
         {
@@ -507,7 +628,7 @@ internal sealed class OverlayForm : Form
         })
         {
             // Dot, text and the waveform's hairline share the row's centre line.
-            g.DrawString(StatusText(), _titleFont, titleBrush, new RectangleF(38, 0, titleWidth, Height), format);
+            g.DrawString(StatusText(), _titleFont, titleBrush, new RectangleF(titleX, 0, titleWidth, Height), format);
         }
 
         if (listening)
@@ -524,7 +645,7 @@ internal sealed class OverlayForm : Form
     private Rectangle WaveRect()
     {
         var width = (int)(WaveSamples * WavePitch);
-        return new Rectangle(Width - 18 - width, (Height - 28) / 2, width, 28);
+        return new Rectangle(Width - PadX - width, (Height - 28) / 2, width, 28);
     }
 
     private void ResetWave()
@@ -658,6 +779,7 @@ internal sealed class OverlayForm : Form
         {
             _pollTimer.Dispose();
             _waveTimer.Dispose();
+            _presenceTimer.Dispose();
             _waveBrush.Dispose();
             _wavePath.Dispose();
             _waveRestPen.Dispose();
