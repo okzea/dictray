@@ -28,11 +28,15 @@ internal static class Program
                     supports = new[]
                     {
                         "state",
-                        "set"
+                        "set",
+                        "duck-apps",
+                        "sessions"
                     }
                 }),
                 "state" => HandleState(),
                 "set" => HandleSet(ReadRequest<SetVolumeRequest>() ?? new SetVolumeRequest()),
+                "sessions" => WriteJson(new { ok = true, sessions = AppDucker.Describe() }),
+                "duck-apps" => AppDucker.Run(args.Length > 1 && int.TryParse(args[1], out var rootPid) ? rootPid : 0),
                 _ => Fail($"Unknown command \"{command}\".")
             };
         }
@@ -194,6 +198,7 @@ internal static class CoreAudioGuids
 {
     public static readonly Guid MMDeviceEnumeratorClsid = new("BCDE0395-E52F-467C-8E3D-C4579291692E");
     public static readonly Guid AudioEndpointVolumeIid = new("5CDF2C82-841E-4546-9722-0CF74078229A");
+    public static readonly Guid AudioSessionManager2Iid = new("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F");
 }
 
 internal enum EDataFlow
@@ -317,4 +322,544 @@ internal interface IAudioEndpointVolume
 
     [PreserveSig]
     int GetVolumeRange(out float volumeMinDb, out float volumeMaxDb, out float volumeIncrementDb);
+}
+
+/// <summary>
+/// Ducks every other app's audio session instead of the endpoint volume, the
+/// way the Windows communications ducking does: the system volume and the
+/// sessions of the process tree rooted at <c>rootPid</c> (DicTray, its earcon
+/// players and helpers) stay where they are, so our own chimes are never cut.
+///
+/// It lowers each session's channel volumes (IChannelAudioVolume), not the
+/// session's master volume (ISimpleAudioVolume) that the Volume Mixer slider
+/// shows: the mixer never moves, and a user who drags an app's slider while
+/// ducked changes a different value than the one we restore.
+///
+/// Long-running. stdin takes one command per line, each answered by one JSON
+/// line on stdout:
+///   duck LEVEL      other apps play at LEVEL (0..1) of their own volume
+///   restore         puts back every session we lowered
+/// When stdin closes (DicTray quit or crashed) it restores and exits.
+/// </summary>
+internal static class AppDucker
+{
+    private const float ChangeTolerance = 0.01f;
+    private const int DuckSteps = 8;
+    private const int DuckStepMs = 20;
+    private const int RestoreSteps = 12;
+    private const int RestoreStepMs = 25;
+
+    private sealed class DuckedSession
+    {
+        public required IChannelAudioVolume Volume { get; init; }
+        public required float[] Original { get; init; }
+        public float[] Applied { get; set; } = [];
+    }
+
+    private static readonly Dictionary<string, DuckedSession> Ducked = new();
+
+    public static int Run(int rootPid)
+    {
+        var excluded = rootPid > 0 ? ProcessTree.Collect(rootPid) : new HashSet<uint>();
+        excluded.Add((uint)Environment.ProcessId);
+
+        string? line;
+        while ((line = Console.In.ReadLine()) != null)
+        {
+            var parts = line.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 0)
+            {
+                continue;
+            }
+
+            try
+            {
+                switch (parts[0].ToLowerInvariant())
+                {
+                    case "duck":
+                        var level = parts.Length > 1 && float.TryParse(parts[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var parsed)
+                            ? Math.Clamp(parsed, 0f, 1f)
+                            : 0.3f;
+                        // Children started since the last duck (a new earcon
+                        // player) belong to us too.
+                        if (rootPid > 0)
+                        {
+                            excluded.UnionWith(ProcessTree.Collect(rootPid));
+                        }
+                        Reply(new { ok = true, ducked = Duck(level, excluded) });
+                        break;
+                    case "restore":
+                        Reply(new { ok = true, restored = Restore() });
+                        break;
+                    default:
+                        Reply(new { ok = false, error = $"Unknown duck-apps command \"{parts[0]}\"." });
+                        break;
+                }
+            }
+            catch (Exception error)
+            {
+                Reply(new { ok = false, error = error.Message });
+            }
+        }
+
+        try
+        {
+            Restore();
+        }
+        catch
+        {
+            // Exiting anyway.
+        }
+        return 0;
+    }
+
+    /// <summary>Every live session with its process id and channel volumes, for diagnostics.</summary>
+    public static object[] Describe()
+    {
+        var list = new List<object>();
+        foreach (var (instanceId, control) in AudioSessions.EnumerateActive())
+        {
+            control.GetProcessId(out var pid);
+            var volumes = control is IChannelAudioVolume volume ? ReadVolumes(volume) : [];
+            list.Add(new { pid, volumes });
+            Marshal.ReleaseComObject(control);
+        }
+        return list.ToArray();
+    }
+
+    private static void Reply(object payload)
+    {
+        Console.Out.WriteLine(JsonSerializer.Serialize(payload));
+        Console.Out.Flush();
+    }
+
+    private static int Duck(float level, HashSet<uint> excluded)
+    {
+        var moves = new List<(IChannelAudioVolume Volume, float[] From, float[] To)>();
+        var seen = new HashSet<string>();
+
+        foreach (var (instanceId, control) in AudioSessions.EnumerateActive())
+        {
+            if (!seen.Add(instanceId))
+            {
+                Marshal.ReleaseComObject(control);
+                continue;
+            }
+
+            if (control.GetProcessId(out var pid) == 0 && excluded.Contains(pid))
+            {
+                Marshal.ReleaseComObject(control);
+                continue;
+            }
+
+            if (control is not IChannelAudioVolume volume)
+            {
+                Marshal.ReleaseComObject(control);
+                continue;
+            }
+
+            var current = ReadVolumes(volume);
+            Ducked.TryGetValue(instanceId, out var known);
+            if (current.Length == 0 || known != null)
+            {
+                // Already held through known.Volume, or nothing to duck.
+                Marshal.ReleaseComObject(volume);
+            }
+            if (current.Length == 0)
+            {
+                continue;
+            }
+
+            if (known != null)
+            {
+                if (!SameVolumes(current, known.Applied))
+                {
+                    // Moved by someone else while ducked: no longer ours.
+                    Ducked.Remove(instanceId);
+                    continue;
+                }
+            }
+            else
+            {
+                known = new DuckedSession { Volume = volume, Original = current };
+                Ducked[instanceId] = known;
+            }
+
+            var target = known.Original.Select(value => value * level).ToArray();
+            known.Applied = target;
+            moves.Add((known.Volume, current, target));
+        }
+
+        Ramp(moves, DuckSteps, DuckStepMs);
+        return moves.Count;
+    }
+
+    private static int Restore()
+    {
+        var moves = new List<(IChannelAudioVolume Volume, float[] From, float[] To)>();
+        foreach (var session in Ducked.Values)
+        {
+            float[] current;
+            try
+            {
+                current = ReadVolumes(session.Volume);
+            }
+            catch
+            {
+                continue; // The app closed while ducked.
+            }
+
+            if (current.Length > 0 && SameVolumes(current, session.Applied))
+            {
+                moves.Add((session.Volume, current, session.Original));
+            }
+        }
+
+        Ramp(moves, RestoreSteps, RestoreStepMs);
+        foreach (var session in Ducked.Values)
+        {
+            Marshal.ReleaseComObject(session.Volume);
+        }
+        Ducked.Clear();
+        return moves.Count;
+    }
+
+    private static void Ramp(List<(IChannelAudioVolume Volume, float[] From, float[] To)> moves, int steps, int stepMs)
+    {
+        if (moves.Count == 0)
+        {
+            return;
+        }
+
+        var context = Guid.Empty;
+        for (var step = 1; step <= steps; step++)
+        {
+            var t = (float)step / steps;
+            foreach (var (volume, from, to) in moves)
+            {
+                var values = new float[to.Length];
+                for (var channel = 0; channel < to.Length; channel++)
+                {
+                    var start = channel < from.Length ? from[channel] : to[channel];
+                    values[channel] = Math.Clamp(start + (to[channel] - start) * t, 0f, 1f);
+                }
+                try
+                {
+                    volume.SetAllVolumes((uint)values.Length, values, ref context);
+                }
+                catch
+                {
+                    // The app closed mid-ramp.
+                }
+            }
+
+            if (step < steps)
+            {
+                Thread.Sleep(stepMs);
+            }
+        }
+    }
+
+    private static float[] ReadVolumes(IChannelAudioVolume volume)
+    {
+        Marshal.ThrowExceptionForHR(volume.GetChannelCount(out var count));
+        var values = new float[count];
+        if (count > 0)
+        {
+            Marshal.ThrowExceptionForHR(volume.GetAllVolumes(count, values));
+        }
+        return values;
+    }
+
+    private static bool SameVolumes(float[] a, float[] b)
+    {
+        if (a.Length != b.Length)
+        {
+            return false;
+        }
+        for (var i = 0; i < a.Length; i++)
+        {
+            if (Math.Abs(a[i] - b[i]) > ChangeTolerance)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+internal static class AudioSessions
+{
+    private const uint DeviceStateActive = 0x1;
+    private const int AudioSessionStateExpired = 2;
+
+    /// <summary>Live sessions on every active output device, keyed by instance id.</summary>
+    public static IEnumerable<(string InstanceId, IAudioSessionControl2 Control)> EnumerateActive()
+    {
+        var enumeratorType = Type.GetTypeFromCLSID(CoreAudioGuids.MMDeviceEnumeratorClsid, throwOnError: true)!;
+        var enumerator = (IMMDeviceEnumerator)Activator.CreateInstance(enumeratorType)!;
+        var results = new List<(string, IAudioSessionControl2)>();
+        try
+        {
+            Marshal.ThrowExceptionForHR(enumerator.EnumAudioEndpoints(EDataFlow.eRender, DeviceStateActive, out var collectionPtr));
+            var collection = (IMMDeviceCollection)Marshal.GetObjectForIUnknown(collectionPtr);
+            Marshal.Release(collectionPtr);
+            Marshal.ThrowExceptionForHR(collection.GetCount(out var deviceCount));
+
+            for (uint deviceIndex = 0; deviceIndex < deviceCount; deviceIndex++)
+            {
+                if (collection.Item(deviceIndex, out var device) != 0)
+                {
+                    continue;
+                }
+
+                var managerId = CoreAudioGuids.AudioSessionManager2Iid;
+                if (device.Activate(ref managerId, (uint)ClsCtx.All, IntPtr.Zero, out var managerObject) != 0)
+                {
+                    Marshal.ReleaseComObject(device);
+                    continue;
+                }
+
+                var manager = (IAudioSessionManager2)managerObject;
+                if (manager.GetSessionEnumerator(out var sessions) == 0)
+                {
+                    sessions.GetCount(out var sessionCount);
+                    for (var sessionIndex = 0; sessionIndex < sessionCount; sessionIndex++)
+                    {
+                        if (sessions.GetSession(sessionIndex, out var session) != 0)
+                        {
+                            continue;
+                        }
+
+                        var control = (IAudioSessionControl2)session;
+                        if (control.GetState(out var state) != 0
+                            || state == AudioSessionStateExpired
+                            || control.GetSessionInstanceIdentifier(out var instanceId) != 0
+                            || string.IsNullOrEmpty(instanceId))
+                        {
+                            Marshal.ReleaseComObject(control);
+                            continue;
+                        }
+
+                        results.Add((instanceId, control));
+                    }
+                    Marshal.ReleaseComObject(sessions);
+                }
+
+                Marshal.ReleaseComObject(manager);
+                Marshal.ReleaseComObject(device);
+            }
+
+            Marshal.ReleaseComObject(collection);
+        }
+        finally
+        {
+            Marshal.ReleaseComObject(enumerator);
+        }
+        return results;
+    }
+}
+
+internal static class ProcessTree
+{
+    private const uint Th32csSnapProcess = 0x2;
+
+    /// <summary>rootPid and every process descended from it.</summary>
+    public static HashSet<uint> Collect(int rootPid)
+    {
+        var children = new Dictionary<uint, List<uint>>();
+        var snapshot = CreateToolhelp32Snapshot(Th32csSnapProcess, 0);
+        if (snapshot == IntPtr.Zero || snapshot == new IntPtr(-1))
+        {
+            return new HashSet<uint> { (uint)rootPid };
+        }
+
+        try
+        {
+            var entry = new ProcessEntry32 { dwSize = (uint)Marshal.SizeOf<ProcessEntry32>() };
+            if (Process32FirstW(snapshot, ref entry))
+            {
+                do
+                {
+                    if (!children.TryGetValue(entry.th32ParentProcessID, out var list))
+                    {
+                        children[entry.th32ParentProcessID] = list = new List<uint>();
+                    }
+                    list.Add(entry.th32ProcessID);
+                } while (Process32NextW(snapshot, ref entry));
+            }
+        }
+        finally
+        {
+            CloseHandle(snapshot);
+        }
+
+        var tree = new HashSet<uint> { (uint)rootPid };
+        var pending = new Queue<uint>(tree);
+        while (pending.Count > 0)
+        {
+            if (!children.TryGetValue(pending.Dequeue(), out var list))
+            {
+                continue;
+            }
+            foreach (var child in list)
+            {
+                if (tree.Add(child))
+                {
+                    pending.Enqueue(child);
+                }
+            }
+        }
+        return tree;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct ProcessEntry32
+    {
+        public uint dwSize;
+        public uint cntUsage;
+        public uint th32ProcessID;
+        public IntPtr th32DefaultHeapID;
+        public uint th32ModuleID;
+        public uint cntThreads;
+        public uint th32ParentProcessID;
+        public int pcPriClassBase;
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string szExeFile;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint processId);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool Process32FirstW(IntPtr snapshot, ref ProcessEntry32 entry);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool Process32NextW(IntPtr snapshot, ref ProcessEntry32 entry);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr handle);
+}
+
+[ComImport]
+[Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IMMDeviceCollection
+{
+    [PreserveSig]
+    int GetCount(out uint count);
+
+    [PreserveSig]
+    int Item(uint index, out IMMDevice device);
+}
+
+[ComImport]
+[Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IAudioSessionManager2
+{
+    [PreserveSig]
+    int GetAudioSessionControl(IntPtr sessionGuid, uint flags, out IntPtr sessionControl);
+
+    [PreserveSig]
+    int GetSimpleAudioVolume(IntPtr sessionGuid, uint flags, out IntPtr audioVolume);
+
+    [PreserveSig]
+    int GetSessionEnumerator(out IAudioSessionEnumerator sessionEnum);
+
+    [PreserveSig]
+    int RegisterSessionNotification(IntPtr notification);
+
+    [PreserveSig]
+    int UnregisterSessionNotification(IntPtr notification);
+
+    [PreserveSig]
+    int RegisterDuckNotification([MarshalAs(UnmanagedType.LPWStr)] string sessionId, IntPtr notification);
+
+    [PreserveSig]
+    int UnregisterDuckNotification(IntPtr notification);
+}
+
+[ComImport]
+[Guid("E2F5BB11-0570-40CA-ACDD-3AA01277DEE8")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IAudioSessionEnumerator
+{
+    [PreserveSig]
+    int GetCount(out int count);
+
+    [PreserveSig]
+    int GetSession(int index, [MarshalAs(UnmanagedType.IUnknown)] out object session);
+}
+
+[ComImport]
+[Guid("BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IAudioSessionControl2
+{
+    // IAudioSessionControl
+    [PreserveSig]
+    int GetState(out int state);
+
+    [PreserveSig]
+    int GetDisplayName(IntPtr name);
+
+    [PreserveSig]
+    int SetDisplayName(IntPtr name, IntPtr eventContext);
+
+    [PreserveSig]
+    int GetIconPath(IntPtr path);
+
+    [PreserveSig]
+    int SetIconPath(IntPtr path, IntPtr eventContext);
+
+    [PreserveSig]
+    int GetGroupingParam(out Guid groupingParam);
+
+    [PreserveSig]
+    int SetGroupingParam(IntPtr groupingParam, IntPtr eventContext);
+
+    [PreserveSig]
+    int RegisterAudioSessionNotification(IntPtr client);
+
+    [PreserveSig]
+    int UnregisterAudioSessionNotification(IntPtr client);
+
+    // IAudioSessionControl2
+    [PreserveSig]
+    int GetSessionIdentifier([MarshalAs(UnmanagedType.LPWStr)] out string id);
+
+    [PreserveSig]
+    int GetSessionInstanceIdentifier([MarshalAs(UnmanagedType.LPWStr)] out string id);
+
+    [PreserveSig]
+    int GetProcessId(out uint pid);
+
+    [PreserveSig]
+    int IsSystemSoundsSession();
+
+    [PreserveSig]
+    int SetDuckingPreference([MarshalAs(UnmanagedType.Bool)] bool optOut);
+}
+
+[ComImport]
+[Guid("1C158861-B533-4B30-B1CF-E853E51C59B8")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IChannelAudioVolume
+{
+    [PreserveSig]
+    int GetChannelCount(out uint count);
+
+    [PreserveSig]
+    int SetChannelVolume(uint index, float level, ref Guid eventContext);
+
+    [PreserveSig]
+    int GetChannelVolume(uint index, out float level);
+
+    [PreserveSig]
+    int SetAllVolumes(uint count, [In, MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 0)] float[] volumes, ref Guid eventContext);
+
+    [PreserveSig]
+    int GetAllVolumes(uint count, [Out, MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 0)] float[] volumes);
 }
