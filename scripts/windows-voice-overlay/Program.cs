@@ -67,6 +67,7 @@ internal sealed class OverlayBounds
 internal sealed class OverlayForm : Form
 {
     private const double VisibleOpacity = 0.88;
+    private const int PollMs = 120;
 
     private const int WsExTransparent = 0x20;
     private const int WsExNoActivate = 0x8000000;
@@ -104,6 +105,26 @@ internal sealed class OverlayForm : Form
 
     private OverlayPayload _payload = new() { Visible = false, Phase = "idle" };
     private string _lastRaw = "";
+    private Size _regionSize = Size.Empty;
+
+    // Waveform: a scrolling history of mic levels drawn as flat, mirrored,
+    // round-capped bars. One sample per poll tick; the frame timer only runs
+    // while the newest bar slides in, and silence pushes no sample, so a quiet
+    // or idle overlay costs nothing beyond the state poll.
+    private const int WaveBars = 30;
+    private const float WaveBarWidth = 3f;
+    private const float WavePitch = 5f;
+    private const int WaveFrameMs = 40;
+    private const double WaveSilence = 0.08;
+    private static readonly Color WaveColor = Color.FromArgb(236, 236, 236);
+    private static readonly Color WaveRestColor = Color.FromArgb(72, 72, 72);
+    private readonly float[] _wave = new float[WaveBars];
+    private int _waveHead;
+    private readonly System.Diagnostics.Stopwatch _waveClock = System.Diagnostics.Stopwatch.StartNew();
+    private long _waveSampleAt;
+    private readonly System.Windows.Forms.Timer _waveTimer;
+    private readonly Pen _wavePen = new(WaveColor, WaveBarWidth) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+    private readonly Pen _waveRestPen = new(WaveRestColor, 1f);
 
     public OverlayForm(string statePath)
     {
@@ -124,8 +145,15 @@ internal sealed class OverlayForm : Form
         _accentTimer = new System.Windows.Forms.Timer { Interval = 16 };
         _accentTimer.Tick += (_, _) => StepAccent();
 
-        _pollTimer = new System.Windows.Forms.Timer { Interval = 120 };
-        _pollTimer.Tick += (_, _) => ReloadState();
+        _waveTimer = new System.Windows.Forms.Timer { Interval = WaveFrameMs };
+        _waveTimer.Tick += (_, _) => StepWave();
+
+        _pollTimer = new System.Windows.Forms.Timer { Interval = PollMs };
+        _pollTimer.Tick += (_, _) =>
+        {
+            ReloadState();
+            PushWaveSample();
+        };
         _pollTimer.Start();
 
         WatchParentProcess();
@@ -247,7 +275,16 @@ internal sealed class OverlayForm : Form
             Bounds = target;
         }
 
-        UpdateRegion();
+        if (Size != _regionSize)
+        {
+            _regionSize = Size;
+            UpdateRegion();
+        }
+
+        if (!IsListening())
+        {
+            ResetWave();
+        }
 
         // Application.Run(form) forces the form visible, so the overlay cannot rely
         // on Visible alone: it would sit on screen from launch until the first
@@ -459,25 +496,22 @@ internal sealed class OverlayForm : Form
         }
 
         var accent = _accent;
-
-        // A pulse ring scaled by input level gives visible feedback while recording.
-        var level = Math.Clamp(_payload.InputLevel ?? 0, 0, 1);
-        if (level > 0.01 && (_payload.Phase ?? "").Trim() is "listening" or "processing")
-        {
-            var pulse = (int)Math.Round(6 + (level * 10));
-            using var pulseBrush = new SolidBrush(Color.FromArgb(60, accent));
-            g.FillEllipse(pulseBrush, 24 - pulse, 27 - pulse, pulse * 2, pulse * 2);
-        }
-
         using (var dotBrush = new SolidBrush(accent))
         {
             g.FillEllipse(dotBrush, 18, 21, 12, 12);
         }
 
+        var listening = IsListening();
+        var titleWidth = listening ? WaveRect().Left - 46 : Width - 56;
         using (var titleBrush = new SolidBrush(TitleColor))
         using (var format = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
         {
-            g.DrawString(PhaseTitle(), _titleFont, titleBrush, new RectangleF(38, 16, Width - 56, 20), format);
+            g.DrawString(PhaseTitle(), _titleFont, titleBrush, new RectangleF(38, 16, titleWidth, 20), format);
+        }
+
+        if (listening)
+        {
+            DrawWave(g);
         }
 
         using (var detailBrush = new SolidBrush(DetailColor))
@@ -487,11 +521,115 @@ internal sealed class OverlayForm : Form
         }
     }
 
+    private bool IsListening() =>
+        _payload.Visible && string.IsNullOrWhiteSpace(_payload.Error)
+        && (_payload.Phase ?? "").Trim() is "listening" or "processing";
+
+    /// <summary>The waveform sits on the title row, right of "Listening".</summary>
+    private Rectangle WaveRect()
+    {
+        var width = (int)(WaveBars * WavePitch);
+        return new Rectangle(Width - 18 - width, 13, width, 28);
+    }
+
+    private void ResetWave()
+    {
+        _waveTimer.Stop();
+        Array.Clear(_wave);
+        _waveHead = 0;
+    }
+
+    private bool WaveSilent()
+    {
+        foreach (var value in _wave)
+        {
+            if (value > WaveSilence)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void PushWaveSample()
+    {
+        if (!IsListening())
+        {
+            return;
+        }
+
+        var level = Math.Clamp(_payload.InputLevel ?? 0, 0, 1);
+        // Perceptual lift: quiet speech should still move the bars.
+        var sample = (float)Math.Pow(level, 0.7);
+        if (sample <= WaveSilence && WaveSilent())
+        {
+            // A flat line scrolling into a flat line changes no pixel.
+            return;
+        }
+
+        _wave[_waveHead] = sample;
+        _waveHead = (_waveHead + 1) % WaveBars;
+        _waveSampleAt = _waveClock.ElapsedMilliseconds;
+        if (!_waveTimer.Enabled)
+        {
+            _waveTimer.Start();
+        }
+        Invalidate(WaveRect());
+    }
+
+    private float WaveProgress() =>
+        Math.Clamp((_waveClock.ElapsedMilliseconds - _waveSampleAt) / (float)PollMs, 0f, 1f);
+
+    private void StepWave()
+    {
+        Invalidate(WaveRect());
+        // Stop once the newest bar has finished sliding in: nothing moves until
+        // the next sample, which restarts the timer.
+        if (WaveProgress() >= 1f)
+        {
+            _waveTimer.Stop();
+        }
+    }
+
+    private void DrawWave(Graphics g)
+    {
+        var rect = WaveRect();
+        var mid = rect.Top + (rect.Height / 2f);
+        var maxHalf = (rect.Height - WaveBarWidth) / 2f;
+        // Newest bar enters at the right edge and slides one pitch left over a
+        // poll interval, so the history scrolls continuously between samples.
+        var slide = (1f - WaveProgress()) * WavePitch;
+        // Silence reads as a flat hairline; bars rise from it only with sound.
+        g.DrawLine(_waveRestPen, rect.Left, mid, rect.Right, mid);
+        var state = g.Save();
+        g.SetClip(rect);
+        for (var i = 0; i < WaveBars; i++)
+        {
+            // i = 0 is the newest sample.
+            var value = _wave[(_waveHead - 1 - i + (WaveBars * 2)) % WaveBars];
+            var x = rect.Right - (WaveBarWidth / 2f) - (i * WavePitch) + slide;
+            if (x < rect.Left - WaveBarWidth)
+            {
+                break;
+            }
+            if (value <= WaveSilence)
+            {
+                continue;
+            }
+            var half = value * maxHalf;
+            g.DrawLine(_wavePen, x, mid - half, x, mid + half + 0.01f);
+        }
+        g.Restore(state);
+    }
+
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
             _pollTimer.Dispose();
+            _waveTimer.Dispose();
+            _wavePen.Dispose();
+            _waveRestPen.Dispose();
             _accentTimer.Dispose();
             _titleFont.Dispose();
             _detailFont.Dispose();

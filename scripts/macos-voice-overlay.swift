@@ -23,8 +23,112 @@ struct OverlayPayload: Decodable {
 final class OverlayView: NSView {
   var payload = OverlayPayload(visible: false, phase: "idle", targetWindow: "", note: "", error: "", inputLevel: 0, bounds: nil, quit: nil) {
     didSet {
+      if !isListening {
+        resetWave()
+      }
       needsDisplay = true
     }
+  }
+
+  // Waveform: a scrolling history of mic levels drawn as flat, mirrored,
+  // round-capped bars, one sample per poll tick. The frame timer runs only
+  // while the newest bar slides in, so silence and idle cost nothing extra.
+  static let sampleInterval: TimeInterval = 0.08
+  private static let waveBars = 30
+  private static let waveBarWidth: CGFloat = 3
+  private static let wavePitch: CGFloat = 5
+  private static let waveSilence: CGFloat = 0.08
+  private static let waveFrameInterval: TimeInterval = 0.04
+  private var wave = [CGFloat](repeating: 0, count: OverlayView.waveBars)
+  private var waveHead = 0
+  private var waveSampleAt = Date.distantPast
+  private var waveTimer: Timer?
+
+  private var isListening: Bool {
+    let phase = (payload.phase ?? "idle").trimmingCharacters(in: .whitespacesAndNewlines)
+    return payload.visible == true && (payload.error ?? "").isEmpty && (phase == "listening" || phase == "processing")
+  }
+
+  private var waveRect: NSRect {
+    let width = CGFloat(OverlayView.waveBars) * OverlayView.wavePitch
+    let rect = bounds.insetBy(dx: 1, dy: 1)
+    return NSRect(x: bounds.width - 18 - width, y: rect.height - 27 - 14, width: width, height: 28)
+  }
+
+  private func resetWave() {
+    waveTimer?.invalidate()
+    waveTimer = nil
+    wave = [CGFloat](repeating: 0, count: OverlayView.waveBars)
+    waveHead = 0
+  }
+
+  private var waveProgress: CGFloat {
+    CGFloat(min(1, max(0, Date().timeIntervalSince(waveSampleAt) / OverlayView.sampleInterval)))
+  }
+
+  func pushWaveSample() {
+    guard isListening else {
+      return
+    }
+    let level = CGFloat(min(1, max(0, payload.inputLevel ?? 0)))
+    // Perceptual lift: quiet speech should still move the bars.
+    let sample = pow(level, 0.7)
+    if sample <= OverlayView.waveSilence && !wave.contains(where: { $0 > OverlayView.waveSilence }) {
+      // A flat line scrolling into a flat line changes no pixel.
+      return
+    }
+    wave[waveHead] = sample
+    waveHead = (waveHead + 1) % OverlayView.waveBars
+    waveSampleAt = Date()
+    if waveTimer == nil {
+      waveTimer = Timer.scheduledTimer(withTimeInterval: OverlayView.waveFrameInterval, repeats: true) { [weak self] _ in
+        self?.stepWave()
+      }
+    }
+    setNeedsDisplay(waveRect)
+  }
+
+  private func stepWave() {
+    setNeedsDisplay(waveRect)
+    // Stop once the newest bar has slid in; the next sample restarts it.
+    if waveProgress >= 1 {
+      waveTimer?.invalidate()
+      waveTimer = nil
+    }
+  }
+
+  private func drawWave() {
+    let rect = waveRect
+    let mid = rect.midY
+    let maxHalf = (rect.height - OverlayView.waveBarWidth) / 2
+    // Silence reads as a flat hairline; bars rise from it only with sound.
+    NSColor(calibratedWhite: 0.28, alpha: 1).setStroke()
+    let rest = NSBezierPath()
+    rest.lineWidth = 1
+    rest.move(to: NSPoint(x: rect.minX, y: mid))
+    rest.line(to: NSPoint(x: rect.maxX, y: mid))
+    rest.stroke()
+
+    NSGraphicsContext.saveGraphicsState()
+    NSBezierPath(rect: rect).addClip()
+    NSColor(calibratedWhite: 0.93, alpha: 1).setStroke()
+    let bars = NSBezierPath()
+    bars.lineWidth = OverlayView.waveBarWidth
+    bars.lineCapStyle = .round
+    // Newest bar enters at the right edge and slides one pitch left per sample.
+    let slide = (1 - waveProgress) * OverlayView.wavePitch
+    for i in 0..<OverlayView.waveBars {
+      let value = wave[(waveHead - 1 - i + OverlayView.waveBars * 2) % OverlayView.waveBars]
+      if value <= OverlayView.waveSilence {
+        continue
+      }
+      let x = rect.maxX - OverlayView.waveBarWidth / 2 - CGFloat(i) * OverlayView.wavePitch + slide
+      let half = value * maxHalf
+      bars.move(to: NSPoint(x: x, y: mid - half))
+      bars.line(to: NSPoint(x: x, y: mid + half))
+    }
+    bars.stroke()
+    NSGraphicsContext.restoreGraphicsState()
   }
 
   override var isOpaque: Bool {
@@ -113,7 +217,12 @@ final class OverlayView: NSView {
       .foregroundColor: NSColor(calibratedWhite: 1, alpha: 0.74)
     ]
 
-    NSString(string: phaseTitle()).draw(in: NSRect(x: 38, y: rect.height - 37, width: rect.width - 56, height: 20), withAttributes: titleAttributes)
+    let listening = isListening
+    let titleWidth = listening ? waveRect.minX - 46 : rect.width - 56
+    NSString(string: phaseTitle()).draw(in: NSRect(x: 38, y: rect.height - 37, width: titleWidth, height: 20), withAttributes: titleAttributes)
+    if listening {
+      drawWave()
+    }
     NSString(string: detailText()).draw(in: NSRect(x: 18, y: 10, width: rect.width - 36, height: 26), withAttributes: detailAttributes)
   }
 }
@@ -205,8 +314,9 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     panel.orderOut(nil)
     window = panel
     refresh()
-    timer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
+    timer = Timer.scheduledTimer(withTimeInterval: OverlayView.sampleInterval, repeats: true) { [weak self] _ in
       self?.refresh()
+      self?.overlayView.pushWaveSample()
     }
   }
 
