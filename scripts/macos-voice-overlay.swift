@@ -448,10 +448,11 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     // A cancel shakes the overlay, then fades it out, and keeps it dismissed
     // for the rest of that idle notice; the next turn clears it.
     if payload.visible != true || normalizedPhase(payload) != "idle" {
-      // A new turn overrides a cancellation still shaking out, or the end of
-      // that shake would hide the overlay the new turn is showing.
       cancelDismissed = false
-      if shakeTimer != nil {
+      // Only a new turn stops a cancellation still shaking out, or the end of
+      // that shake would hide the overlay the new turn is showing. The hide
+      // that follows a cancel must not stop it: the fade waits for the shake.
+      if payload.visible == true && normalizedPhase(payload) != "idle" && shakeTimer != nil {
         shakeTimer?.invalidate()
         shakeTimer = nil
         window?.setFrameOrigin(restFrame.origin)
@@ -513,9 +514,9 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         timer.invalidate()
         self.shakeTimer = nil
         window.setFrameOrigin(self.restFrame.origin)
-        if self.cancelDismissed {
-          self.setPresence(false, rest: self.restFrame)
-        }
+        // A new turn invalidates this timer, so reaching the end means the
+        // cancellation still stands, even if its hide already arrived.
+        self.setPresence(false, rest: self.restFrame)
         return
       }
       let decay = 1 - t / OverlayController.shakeDuration

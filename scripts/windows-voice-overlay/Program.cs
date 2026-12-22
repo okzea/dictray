@@ -338,10 +338,14 @@ internal sealed class OverlayForm : Form
         var phase = (_payload.Phase ?? "idle").Trim();
         if (!_payload.Visible || phase != "idle")
         {
-            // A new turn overrides a cancellation still shaking out, or the end of
-            // that shake would hide the overlay the new turn is showing.
             _cancelDismissed = false;
-            _shakeStartedAt = -1;
+            // Only a new turn stops a cancellation still shaking out, or the end of
+            // that shake would hide the overlay the new turn is showing. The hide
+            // that follows a cancel must not stop it: the fade waits for the shake.
+            if (_payload.Visible && phase != "idle")
+            {
+                _shakeStartedAt = -1;
+            }
         }
         else if (_payload.Cancelled == true && !_cancelDismissed)
         {
