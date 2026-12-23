@@ -13,6 +13,7 @@ import { buildCallNotesHookPayload, normalizeCallNotesHookCommand, runCallNotesH
 import { createCaptureBridge } from '../src/capture-bridge.mjs'
 import { createDiagnosticsLog } from '../src/diagnostics-log.mjs'
 import { createEarconPlayer } from '../src/earcon-player.mjs'
+import { createLiveTranscription } from '../src/live-transcription.mjs'
 import { buildDictationSteps, renderTimingTimeline } from '../src/timing-timeline.mjs'
 import { createWarmupRetry } from '../src/warmup-retry.mjs'
 import {
@@ -26,6 +27,7 @@ import {
   CAPTURE_BACKEND_NATIVE,
   CAPTURE_EVENT_ERROR,
   CAPTURE_EVENT_INPUT_DEVICES,
+  CAPTURE_EVENT_AUDIO_CHUNK,
   CAPTURE_EVENT_INPUT_LEVEL,
   CAPTURE_EVENT_READY,
   CAPTURE_EVENT_RECORDING_STATE,
@@ -3066,6 +3068,7 @@ async function cancelDictationCapture(reason = 'Dictation was cancelled.') {
     phase: voiceState.phase,
     captureRecordingPhase
   })
+  liveTranscription.cancel()
   let cancelled = cancelActiveSubmission(reason)
 
   if (
@@ -7210,6 +7213,7 @@ async function processAudioSubmission(payload = {}, { control = null } = {}) {
   const pressEnterAfterInsertForSubmission = activePressEnterAfterInsert
   activeSubmission = submission
   const signal = submission.controller.signal
+  const liveId = liveTranscription.finish()
   const startedAt = performance.now()
   const marks = { stop: captureStoppedAt ?? undefined, submit: startedAt }
   captureStoppedAt = null
@@ -7249,7 +7253,7 @@ async function processAudioSubmission(payload = {}, { control = null } = {}) {
       transcribePayload = await transcribeDictationAudio(
         Buffer.from(audioBytes),
         payload?.mimeType || 'application/octet-stream',
-        { signal }
+        { signal, liveId }
       )
     } catch (error) {
       if (isAbortError(error)) {
@@ -7285,7 +7289,8 @@ async function processAudioSubmission(payload = {}, { control = null } = {}) {
     await appendDiagnosticsLog('submission-transcribed', {
       sttMs,
       transcriptLength: String(transcribePayload?.transcript || '').trim().length,
-      timingsMs: transcribePayload?.timingsMs || null
+      timingsMs: transcribePayload?.timingsMs || null,
+      live: transcribePayload?.live || null
     })
     const rawTranscript = String(transcribePayload?.transcript || '').trim()
     const transcript = normalizeSpeechTranscript(rawTranscript)
@@ -8197,6 +8202,9 @@ async function handleCaptureBackendEvent(message = {}) {
       trackControlCaptureRecordingState(nextPhase)
       return
     }
+    case CAPTURE_EVENT_AUDIO_CHUNK:
+      liveTranscription.push(Number(payload?.offset), Buffer.from(String(payload?.audioBase64 || ''), 'base64'))
+      return
     case CAPTURE_EVENT_INPUT_LEVEL:
       syncVoiceInputLevel(payload?.level)
       return
@@ -8626,6 +8634,17 @@ async function handleNearbyPresence(event = {}) {
     rebuildMenu()
   }
 }
+
+// A paired host gets the whole recording at the end, so nothing is done here meanwhile.
+const liveTranscription = createLiveTranscription({
+  enabled: () => Boolean(speech)
+    && runtimeConfig?.stt?.provider === 'local'
+    && runtimeConfig.stt.local?.liveTranscription !== false
+    && !sharedInferenceClient?.isAvailable?.(),
+  send: (liveId, offset, audio) => speech.sendLiveAudio(liveId, offset, audio),
+  cancel: (liveId) => speech.cancelLiveAudio(liveId),
+  logger: (message) => console.log(`[dictray] ${message}`)
+})
 
 // Uses the paired host when one is announcing, and this device's own model
 // otherwise or when the host fails.

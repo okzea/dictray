@@ -675,6 +675,38 @@ class LocalSttDaemonClient {
     }, timeoutMs)
   }
 
+  sttHeaders(payload = {}) {
+    return {
+      'x-stt-model': String(payload?.model || '').trim() || 'base.en',
+      'x-stt-model-dir': String(payload?.modelDir || '').trim(),
+      'x-stt-device': String(payload?.device || '').trim() || 'auto',
+      'x-stt-compute-type': String(payload?.computeType || '').trim() || 'auto',
+      'x-stt-language': String(payload?.language || '').trim(),
+      'x-stt-initial-prompt-b64': encodeHeaderBase64(payload?.initialPrompt)
+    }
+  }
+
+  // Live audio is a head start, never needed: no daemon is started, restarted
+  // or retried for it.
+  async postLive(pathname, liveId, { offset = 0, audio, payload } = {}) {
+    if (!this.baseUrl) {
+      throw new Error('The Speech to Text daemon is not running.')
+    }
+    const result = await fetchJson(`${this.baseUrl}${pathname}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/octet-stream',
+        ...this.sttHeaders(payload),
+        'x-stt-live-id': liveId,
+        'x-stt-live-offset': String(offset)
+      },
+      body: audio
+    }, 10000)
+    if (!result.ok) {
+      throw new Error(result.payload?.error || `Live audio failed with ${result.status}`)
+    }
+  }
+
   async transcribe(audioBuffer, contentType, payload = {}, options = {}, retry = true) {
     try {
       const baseUrl = await this.ensureStarted()
@@ -682,12 +714,8 @@ class LocalSttDaemonClient {
         method: 'POST',
         headers: {
           'content-type': contentType || 'application/octet-stream',
-          'x-stt-model': String(payload?.model || '').trim() || 'base.en',
-          'x-stt-model-dir': String(payload?.modelDir || '').trim(),
-          'x-stt-device': String(payload?.device || '').trim() || 'auto',
-          'x-stt-compute-type': String(payload?.computeType || '').trim() || 'auto',
-          'x-stt-language': String(payload?.language || '').trim(),
-          'x-stt-initial-prompt-b64': encodeHeaderBase64(payload?.initialPrompt)
+          ...this.sttHeaders(payload),
+          'x-stt-live-id': String(options?.liveId || '')
         },
         signal: options?.signal || null,
         body: audioBuffer
@@ -1337,6 +1365,27 @@ export class SpeechTools {
     }
   }
 
+  localSttPayload(options = {}) {
+    const stt = this.config.stt.local
+    return {
+      model: String(stt.model || '').trim() || 'base.en',
+      modelDir: String(stt.modelDir || '').trim(),
+      device: String(stt.device || '').trim() || 'auto',
+      computeType: String(stt.computeType || '').trim() || 'auto',
+      // A paired device using this one's model sends its own language and prompt.
+      language: String((options?.language ?? stt.language) || '').trim(),
+      initialPrompt: String((options?.initialPrompt ?? stt.initialPrompt) || '').trim()
+    }
+  }
+
+  async sendLiveAudio(liveId, offset, audio) {
+    await this.localSttDaemon().postLive('/live', liveId, { offset, audio, payload: this.localSttPayload() })
+  }
+
+  async cancelLiveAudio(liveId) {
+    await this.localSttDaemon().postLive('/live/cancel', liveId)
+  }
+
   async transcribeViaLocal(audioBuffer, contentType, started, options = {}) {
     const stt = this.config.stt.local
     const configuredTimeoutMs = Number(options?.timeoutMs ?? this.config?.stt?.timeoutMs)
@@ -1345,16 +1394,9 @@ export class SpeechTools {
       : 120000
     try {
       const transcribeStarted = performance.now()
-      const payload = await this.localSttDaemon().transcribe(audioBuffer, contentType, {
-        model: String(stt.model || '').trim() || 'base.en',
-        modelDir: String(stt.modelDir || '').trim(),
-        device: String(stt.device || '').trim() || 'auto',
-        computeType: String(stt.computeType || '').trim() || 'auto',
-        // A paired device using this one's model sends its own language and prompt.
-        language: String((options?.language ?? stt.language) || '').trim(),
-        initialPrompt: String((options?.initialPrompt ?? stt.initialPrompt) || '').trim()
-      }, {
+      const payload = await this.localSttDaemon().transcribe(audioBuffer, contentType, this.localSttPayload(options), {
         signal: options?.signal || null,
+        liveId: options?.liveId || '',
         timeoutMs
       })
 
@@ -1365,6 +1407,8 @@ export class SpeechTools {
       return {
         transcript: String(payload.transcript || '').trim(),
         language: String(payload.language || 'en'),
+        // How much was already transcribed when the recording stopped.
+        live: payload?.live || null,
         usedVadFallback: Boolean(payload?.usedVadFallback),
         timingsMs: {
           normalize: Number(payload?.timingsMs?.normalize || 0),

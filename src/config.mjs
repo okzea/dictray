@@ -27,7 +27,9 @@ const DEFAULTS = {
       computeType: 'auto',
       // A Whisper language code such as 'fr', a list such as 'en,fr' to detect
       // among per dictation, or empty to detect any language.
-      language: 'en'
+      language: 'en',
+      // Transcribe long dictations at their pauses while they are spoken.
+      liveTranscription: true
     },
     http: {
       baseUrl: 'http://127.0.0.1:4593',
@@ -268,7 +270,9 @@ export async function loadConfig(configPathArg) {
         ? bundledStt.modelDir
         : resolvePathLike(rootDir, parsedLocalModelDir || DEFAULTS.stt.local.modelDir),
       device: String(parsedStt?.local?.device || parsedLegacyStt?.local?.device || DEFAULTS.stt.local.device).trim() || DEFAULTS.stt.local.device,
-      computeType: String(parsedStt?.local?.computeType || parsedLegacyStt?.local?.computeType || DEFAULTS.stt.local.computeType).trim() || DEFAULTS.stt.local.computeType
+      computeType: String(parsedStt?.local?.computeType || parsedLegacyStt?.local?.computeType || DEFAULTS.stt.local.computeType).trim() || DEFAULTS.stt.local.computeType,
+      liveTranscription: process.env.DICTATION_TRAY_LIVE_TRANSCRIPTION !== '0'
+        && Boolean(parsedStt?.local?.liveTranscription ?? DEFAULTS.stt.local.liveTranscription)
     },
     http: mergeHttpProvider(parsedStt?.http || parsedLegacyStt?.http, DEFAULTS.stt.http)
   }
