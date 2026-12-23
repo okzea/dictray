@@ -19,12 +19,15 @@ function clampUnit(value, fallback = 0) {
  * included) alone: `WindowsSystemVolume.exe` (per-session channel volumes) or
  * `macos-app-ducking` (a muting process tap replayed at a lower gain). One
  * command per line, one JSON reply per line. If DicTray dies, the helper's
- * stdin closes and it restores.
+ * stdin closes and it restores. If the helper itself is killed, the next one
+ * repairs the volumes from `recordPath` (Windows only).
  */
 export class AppDuckingHelperBridge {
-  constructor({ helperPath, rootPid = process.pid, logger = () => {} } = {}) {
+  constructor({ helperPath, rootPid = process.pid, recordPath = '', logger = () => {} } = {}) {
     this.helperPath = helperPath
     this.rootPid = rootPid
+    this.recordPath = recordPath
+    this.lost = false
     this.logger = logger
     this.child = null
     this.pending = []
@@ -35,11 +38,19 @@ export class AppDuckingHelperBridge {
   }
 
   restore() {
-    if (!this.child) {
+    if (!this.child && !(this.lost && this.recordPath)) {
       // Nothing running means nothing ducked: a dead helper restored on exit.
+      // A killed one did not, so a new one is started to repair the volumes.
       return Promise.resolve({ ok: true, restored: 0 })
     }
     return this.send('restore')
+  }
+
+  // Starts the helper now, which repairs what a killed one left lowered.
+  recover() {
+    if (this.recordPath && !this.child) {
+      this.start()
+    }
   }
 
   close() {
@@ -49,15 +60,17 @@ export class AppDuckingHelperBridge {
   }
 
   start() {
-    const child = spawn(this.helperPath, ['duck-apps', String(this.rootPid)], {
+    const child = spawn(this.helperPath, ['duck-apps', String(this.rootPid), ...(this.recordPath ? [this.recordPath] : [])], {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true
     })
     this.child = child
+    this.lost = false
 
     const fail = (error) => {
       if (this.child === child) {
         this.child = null
+        this.lost = true
       }
       for (const entry of this.pending.splice(0)) {
         clearTimeout(entry.timer)
@@ -185,10 +198,10 @@ export class AppDuckCoordinator {
     return this.releaseMatching(() => true)
   }
 
-  // The helper restores on its own when DicTray dies, so there is nothing to
-  // repair at start.
-  recoverAfterCrash() {
-    return Promise.resolve(false)
+  // The helper restores on its own when DicTray dies. Only a killed helper
+  // leaves volumes lowered, and starting a new one repairs them.
+  async recoverAfterCrash() {
+    this.bridge.recover?.()
   }
 
   async dispose() {

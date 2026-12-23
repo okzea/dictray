@@ -8818,12 +8818,16 @@ async function bootstrap() {
     ? new AppDuckCoordinator({
       bridge: new AppDuckingHelperBridge({
         helperPath: appDuckingHelper,
+        recordPath: process.platform === 'win32' && stateDir ? path.join(stateDir, 'app-duck.json') : '',
         logger: (message) => console.log(message)
       }),
       fallback: systemVolumeDucking,
       logger: (message) => console.log(message)
     })
     : systemVolumeDucking
+  if (volumeDucking !== systemVolumeDucking) {
+    void volumeDucking.recoverAfterCrash().catch(() => null)
+  }
   await restartNearbyDucking()
   uiAutomation = new UiAutomationBridge()
   earconPlayer = createEarconPlayer({

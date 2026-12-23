@@ -102,6 +102,9 @@ internal sealed class WindowsMediaSystem : IMediaSystem
             }
         }
 
+        public bool IsPaused =>
+            session.GetPlaybackInfo().PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused;
+
         public async Task<MediaSnapshot?> ReadAsync()
         {
             try

@@ -7,5 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="..\..\scripts\windows-system-volume\VideoPause.cs" />
+    <Compile Include="..\..\scripts\windows-system-volume\VolumeRecord.cs" />
   </ItemGroup>
 </Project>

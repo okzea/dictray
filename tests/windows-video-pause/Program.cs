@@ -1,4 +1,5 @@
-// Runs the decision and restore logic of VideoPause.cs against fake players.
+// Runs the decision and restore logic of VideoPause.cs against fake players,
+// and the crash record of VolumeRecord.cs.
 // Prints one "ok NAME" or "not ok NAME: why" line per case; see
 // tests/video-pause.test.mjs.
 const string Tail = " - Google Chrome";
@@ -199,6 +200,119 @@ Case("a second duck keeps the video paused and still resumes it", () =>
     Is(pauser.ResumeAsync().Result, 1, "resumed");
 });
 
+void TouchedWhileSettling(string name, bool playingAfter, params bool[] changes) => Case(name, () =>
+{
+    var world = new World { SettleMs = 300 };
+    var pauser = world.Pauser();
+    pauser.Begin(0.3f);
+    world.Video.PauseAsked.Wait();
+    Thread.Sleep(60);
+    Is(pauser.Work.IsCompleted, false, "still settling");
+    foreach (var playing in changes)
+    {
+        world.Video.Set(playing);
+    }
+    pauser.Work.Wait();
+    Is(pauser.ResumeAsync().Result, 0, "resumed");
+    Is(world.Video.Playing, playingAfter, "playing");
+});
+
+TouchedWhileSettling("restarted and paused again right after our pause stays paused", false, true, false);
+TouchedWhileSettling("restarted right after our pause is left playing", true, true);
+
+Case("restarted and paused again, then dictation ends before settling, stays paused", () =>
+{
+    var world = new World { SettleMs = 300 };
+    var pauser = world.Pauser();
+    pauser.Begin(0.3f);
+    world.Video.PauseAsked.Wait();
+    Thread.Sleep(60);
+    world.Video.Set(playing: true);
+    world.Video.Set(playing: false);
+    pauser.Cancel();
+    Is(pauser.ResumeAsync().Result, 0, "resumed");
+    Is(world.Video.Playing, false, "playing");
+});
+
+void Recorded(string name, Action<string> body) => Case(name, () =>
+{
+    var path = Path.Combine(Path.GetTempPath(), $"dictray-record-{Guid.NewGuid():N}", "app-duck.json");
+    try
+    {
+        body(path);
+    }
+    finally
+    {
+        if (Directory.Exists(Path.GetDirectoryName(path)))
+        {
+            Directory.Delete(Path.GetDirectoryName(path)!, recursive: true);
+        }
+    }
+});
+
+float[] Both(float level) => [level, level];
+// What the next start would put back for an app found at this level, or -1.
+float Repair(string path, float current) =>
+    new VolumeRecord(path).Repairs([("app", Both(current), 0)]) is [var repair] ? repair.Original[0] : -1f;
+
+Recorded("a kill leaves a record that puts back only what we set", (path) =>
+{
+    new VolumeRecord(path).Moving([("app", Both(0.8f), Both(0.8f), Both(0.24f))], 8);
+    Is(Repair(path, 0.24f), 0.8f, "ducked");
+    Is(Repair(path, 0.52f), 0.8f, "halfway down");
+    Is(Repair(path, 0.5f), -1f, "changed since");
+    Is(Repair(path, 1f), -1f, "raised since");
+    Is(new VolumeRecord(path).Repairs([("other", Both(0.24f), 0)]).Count, 0, "another app");
+});
+
+Recorded("a kill during the video fade is repaired from any step", (path) =>
+{
+    var record = new VolumeRecord(path);
+    record.Moving([("app", Both(1f), Both(1f), Both(0.3f))], 8);
+    record.Moving([("app", Both(1f), Both(0.3f), Both(0f))], 15);
+    for (var step = 0; step <= 15; step++)
+    {
+        Is(Repair(path, 0.3f - 0.3f * step / 15), 1f, $"step {step}");
+    }
+});
+
+Recorded("a finished restore leaves nothing behind", (path) =>
+{
+    var record = new VolumeRecord(path);
+    record.Moving([("app", Both(1f), Both(1f), Both(0.3f))], 8);
+    record.Finished([]);
+    Is(File.Exists(path), false, "file");
+});
+
+Recorded("an app that closed while ducked waits for its return", (path) =>
+{
+    var record = new VolumeRecord(path);
+    record.Moving([("app", Both(1f), Both(1f), Both(0.3f)), ("open", Both(1f), Both(1f), Both(0.3f))], 8);
+    record.Finished(["app"]);
+    Is(record.HasLeftovers, true, "waiting");
+    Is(record.OriginalOf("app", Both(0.3f))?[0] ?? -1f, 1f, "a duck does not take the low level for its own");
+    Is(Repair(path, 0.3f), 1f, "repaired by the next start too");
+    record.Repaired(["app"]);
+    Is(File.Exists(path), false, "file");
+});
+
+Recorded("an app not seen yet keeps its record", (path) =>
+{
+    new VolumeRecord(path).Moving([("app", Both(1f), Both(1f), Both(0.3f))], 8);
+    var next = new VolumeRecord(path);
+    next.Repaired(["other"]);
+    next.Moving([("other", Both(1f), Both(1f), Both(0.3f))], 8);
+    next.Finished([]);
+    Is(Repair(path, 0.3f), 1f, "repaired");
+});
+
+Recorded("a damaged record is ignored", (path) =>
+{
+    Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+    File.WriteAllText(path, "{ half");
+    Is(new VolumeRecord(path).HasLeftovers, false, "leftovers");
+});
+
 return failures == 0 ? 0 : 1;
 
 internal sealed class World : IMediaSystem, IVideoAudio
@@ -207,12 +321,13 @@ internal sealed class World : IMediaSystem, IVideoAudio
     public List<string> Log { get; } = [];
     public string Site { get; init; } = " - YouTube";
     public int FadeMs { get; init; }
+    public int SettleMs { get; init; } = 20;
     public Action? OnFade { get; set; }
     public ManualResetEventSlim Fading { get; } = new();
 
     public World() => Video.Log = Log;
 
-    public VideoPauser Pauser() => new(this, this, pollMs: 5, settleMs: 20, confirmMs: 1000);
+    public VideoPauser Pauser() => new(this, this, pollMs: 5, settleMs: SettleMs, confirmMs: 1000);
 
     public Task<IReadOnlyList<IMediaSession>> SessionsAsync() => Task.FromResult<IReadOnlyList<IMediaSession>>([Video]);
 
@@ -241,6 +356,7 @@ internal sealed class FakeSession : IMediaSession
     public ManualResetEventSlim PauseAsked { get; } = new();
     public List<string> Log { get; set; } = [];
     public event Action? PlaybackChanged;
+    public bool IsPaused => Closed ? throw new InvalidOperationException("closed") : !Playing;
 
     public void Set(bool playing)
     {

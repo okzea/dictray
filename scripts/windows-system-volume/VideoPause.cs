@@ -18,6 +18,8 @@ internal interface IMediaSession
 {
     string AppId { get; }
     event Action? PlaybackChanged;
+    /// <summary>Read at once, so changes in quick succession are not mixed up.</summary>
+    bool IsPaused { get; }
     Task<MediaSnapshot?> ReadAsync();
     Task<bool> PauseAsync();
     Task<bool> PlayAsync();
@@ -193,8 +195,40 @@ internal sealed class VideoPauser(IMediaSystem system, IVideoAudio audio, int po
         public required IMediaSession Session { get; init; }
         public required string Title { get; init; }
         public TimeSpan? PausedAt { get; set; }
-        public volatile bool Touched;
-        public Action? Watch { get; set; }
+        private readonly object _lock = new();
+        private bool _paused;
+        private bool _touched;
+
+        public bool HasPaused
+        {
+            get { lock (_lock) { return _paused; } }
+        }
+
+        public bool Touched
+        {
+            get { lock (_lock) { return _touched; } }
+        }
+
+        /// <summary>
+        /// The first pause after our request is ours. Anything but paused after
+        /// that is the user's doing, even if they pause again.
+        /// </summary>
+        public void Observe()
+        {
+            lock (_lock)
+            {
+                try
+                {
+                    var paused = Session.IsPaused;
+                    _touched |= _paused && !paused;
+                    _paused |= paused;
+                }
+                catch
+                {
+                    _touched = true; // The app closed.
+                }
+            }
+        }
     }
 
     private readonly List<HeldVideo> _held = [];
@@ -289,13 +323,14 @@ internal sealed class VideoPauser(IMediaSystem system, IVideoAudio audio, int po
                 // Held before the request goes out: even if it reports a
                 // failure, a pause that lands anyway is undone.
                 _held.Add(video);
+                session.PlaybackChanged += video.Observe;
                 await session.PauseAsync();
                 paused.Add(video);
             }
 
             foreach (var video in paused)
             {
-                await WaitUntilPausedAsync(video.Session, cancel);
+                await WaitUntilPausedAsync(video, cancel);
             }
             // Players report the final position, and drain their audio
             // buffer, a moment after they report the pause.
@@ -305,7 +340,6 @@ internal sealed class VideoPauser(IMediaSystem system, IVideoAudio audio, int po
                 if (await video.Session.ReadAsync() is { Paused: true } settled)
                 {
                     video.PausedAt = settled.Position;
-                    Watch(video);
                 }
             }
         }
@@ -321,44 +355,16 @@ internal sealed class VideoPauser(IMediaSystem system, IVideoAudio audio, int po
         }
     }
 
-    private static void Watch(HeldVideo video)
-    {
-        video.Watch = async () =>
-        {
-            try
-            {
-                if (await video.Session.ReadAsync() is not { Paused: true })
-                {
-                    video.Touched = true;
-                }
-            }
-            catch
-            {
-                video.Touched = true;
-            }
-        };
-        video.Session.PlaybackChanged += video.Watch;
-    }
-
     private async Task<bool> ResumeOneAsync(HeldVideo video)
     {
         try
         {
-            if (video.Watch != null)
-            {
-                video.Session.PlaybackChanged -= video.Watch;
-            }
-            if (video.Touched)
-            {
-                return false;
-            }
-            if (video.PausedAt == null)
-            {
-                // Dictation ended right after the request: let the pause land
-                // first, or the video would stop after we let go of it.
-                await WaitUntilPausedAsync(video.Session, CancellationToken.None);
-            }
-            return VideoRules.ShouldResume(video.Title, video.PausedAt, await video.Session.ReadAsync())
+            // When dictation ended right after the request, let the pause land
+            // first, or the video would stop after we let go of it.
+            await WaitUntilPausedAsync(video, CancellationToken.None);
+            video.Session.PlaybackChanged -= video.Observe;
+            return !video.Touched
+                && VideoRules.ShouldResume(video.Title, video.PausedAt, await video.Session.ReadAsync())
                 && await video.Session.PlayAsync();
         }
         catch (Exception error)
@@ -368,11 +374,12 @@ internal sealed class VideoPauser(IMediaSystem system, IVideoAudio audio, int po
         }
     }
 
-    private async Task WaitUntilPausedAsync(IMediaSession session, CancellationToken cancel)
+    private async Task WaitUntilPausedAsync(HeldVideo video, CancellationToken cancel)
     {
         for (var waited = 0; waited < confirmMs; waited += pollMs)
         {
-            if (await session.ReadAsync() is null or { Paused: true })
+            video.Observe();
+            if (video.HasPaused || video.Touched)
             {
                 return;
             }
