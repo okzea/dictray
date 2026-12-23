@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.RegularExpressions;
 
 /// <summary>What a system media session says about itself right now.</summary>
@@ -7,7 +8,14 @@ internal sealed record MediaSnapshot(
     bool Playing,
     bool Paused,
     bool CanPause,
-    TimeSpan Position);
+    TimeSpan Position,
+    /// <summary>
+    /// Where a playing video is by now: Position dates from UpdatedAt, which
+    /// can be minutes ago. Null when the player gives no usable timeline.
+    /// </summary>
+    TimeSpan? LivePosition = null,
+    DateTimeOffset UpdatedAt = default,
+    double PlaybackRate = 1);
 
 internal sealed record AppWindow(uint ProcessId, string ProcessName, string Title);
 
@@ -121,6 +129,23 @@ internal static class VideoRules
     }
 
     /// <summary>
+    /// Whether the user moved within the video since it was playing at
+    /// "before". Small moves go unnoticed: a player's own position is not exact.
+    /// </summary>
+    public static bool Moved(MediaSnapshot before, MediaSnapshot paused, TimeSpan pauseTook)
+    {
+        // Same update time: the player has not reported where it stopped yet.
+        if (before.LivePosition is not { } expected || paused.UpdatedAt == before.UpdatedAt)
+        {
+            return false;
+        }
+        // The video played on until the pause landed.
+        var tolerance = TimeSpan.FromSeconds(2);
+        return paused.Position < expected - tolerance
+            || paused.Position > expected + pauseTook * Math.Max(before.PlaybackRate, 0) + tolerance;
+    }
+
+    /// <summary>
     /// Windows gets a shortened id, with characters cut from the middle
     /// (agimnkijcamfeangaknmldooml), so both ends have to fit the full one.
     /// </summary>
@@ -194,8 +219,13 @@ internal sealed class VideoPauser(IMediaSystem system, IVideoAudio audio, int po
     {
         public required IMediaSession Session { get; init; }
         public required string Title { get; init; }
+        public required MediaSnapshot Before { get; init; }
+        public required TimeSpan ConfirmWithin { get; init; }
         public TimeSpan? PausedAt { get; set; }
         private readonly object _lock = new();
+        private readonly Stopwatch _sinceHeld = Stopwatch.StartNew();
+        private TimeSpan? _deadline;
+        private TimeSpan _pauseTook;
         private bool _paused;
         private bool _touched;
 
@@ -209,9 +239,26 @@ internal sealed class VideoPauser(IMediaSystem system, IVideoAudio audio, int po
             get { lock (_lock) { return _touched; } }
         }
 
+        /// <summary>The player answered our request: the pause has to show soon.</summary>
+        public void Requested()
+        {
+            lock (_lock) { _deadline = _sinceHeld.Elapsed + ConfirmWithin; }
+        }
+
+        public bool Moved(MediaSnapshot paused)
+        {
+            lock (_lock) { return VideoRules.Moved(Before, paused, _pauseTook); }
+        }
+
+        public void Touch()
+        {
+            lock (_lock) { _touched = true; }
+        }
+
         /// <summary>
-        /// The first pause after our request is ours. Anything but paused after
-        /// that is the user's doing, even if they pause again.
+        /// The first pause after our request is ours, unless it comes too late:
+        /// then the player ignored us and the user paused it. Anything but
+        /// paused after that is the user's doing, even if they pause again.
         /// </summary>
         public void Observe()
         {
@@ -220,8 +267,19 @@ internal sealed class VideoPauser(IMediaSystem system, IVideoAudio audio, int po
                 try
                 {
                     var paused = Session.IsPaused;
-                    _touched |= _paused && !paused;
-                    _paused |= paused;
+                    if (_paused)
+                    {
+                        _touched |= !paused;
+                    }
+                    else if (_sinceHeld.Elapsed > _deadline)
+                    {
+                        _touched = true;
+                    }
+                    else if (paused)
+                    {
+                        _paused = true;
+                        _pauseTook = _sinceHeld.Elapsed;
+                    }
                 }
                 catch
                 {
@@ -319,12 +377,25 @@ internal sealed class VideoPauser(IMediaSystem system, IVideoAudio audio, int po
                 }
                 cancel.ThrowIfCancellationRequested();
                 _handled.Add((session.AppId, title));
-                var video = new HeldVideo { Session = session, Title = title };
+                var video = new HeldVideo
+                {
+                    Session = session,
+                    Title = title,
+                    Before = now,
+                    ConfirmWithin = TimeSpan.FromMilliseconds(confirmMs)
+                };
                 // Held before the request goes out: even if it reports a
                 // failure, a pause that lands anyway is undone.
                 _held.Add(video);
                 session.PlaybackChanged += video.Observe;
-                await session.PauseAsync();
+                try
+                {
+                    await session.PauseAsync();
+                }
+                finally
+                {
+                    video.Requested();
+                }
                 paused.Add(video);
             }
 
@@ -339,6 +410,10 @@ internal sealed class VideoPauser(IMediaSystem system, IVideoAudio audio, int po
             {
                 if (await video.Session.ReadAsync() is { Paused: true } settled)
                 {
+                    if (video.Moved(settled))
+                    {
+                        video.Touch();
+                    }
                     video.PausedAt = settled.Position;
                 }
             }
@@ -363,8 +438,11 @@ internal sealed class VideoPauser(IMediaSystem system, IVideoAudio audio, int po
             // first, or the video would stop after we let go of it.
             await WaitUntilPausedAsync(video, CancellationToken.None);
             video.Session.PlaybackChanged -= video.Observe;
+            var now = await video.Session.ReadAsync();
             return !video.Touched
-                && VideoRules.ShouldResume(video.Title, video.PausedAt, await video.Session.ReadAsync())
+                && VideoRules.ShouldResume(video.Title, video.PausedAt, now)
+                // Dictation ended before the position settled.
+                && (video.PausedAt != null || !video.Moved(now!))
                 && await video.Session.PlayAsync();
         }
         catch (Exception error)
@@ -376,7 +454,8 @@ internal sealed class VideoPauser(IMediaSystem system, IVideoAudio audio, int po
 
     private async Task WaitUntilPausedAsync(HeldVideo video, CancellationToken cancel)
     {
-        for (var waited = 0; waited < confirmMs; waited += pollMs)
+        // Ends by itself: past its deadline a video counts as touched.
+        while (true)
         {
             video.Observe();
             if (video.HasPaused || video.Touched)

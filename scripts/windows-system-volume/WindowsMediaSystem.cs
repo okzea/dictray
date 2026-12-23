@@ -115,18 +115,36 @@ internal sealed class WindowsMediaSystem : IMediaSystem
                 {
                     return null;
                 }
+                var timeline = session.GetTimelineProperties();
                 return new MediaSnapshot(
                     media.Title ?? "",
                     info.PlaybackType == MediaPlaybackType.Video,
                     info.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing,
                     info.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused,
                     info.Controls?.IsPauseEnabled == true,
-                    session.GetTimelineProperties()?.Position ?? TimeSpan.Zero);
+                    timeline?.Position ?? TimeSpan.Zero,
+                    LivePosition(info, timeline),
+                    timeline?.LastUpdatedTime ?? default,
+                    info.PlaybackRate ?? 1);
             }
             catch
             {
                 return null; // The app closed.
             }
+        }
+
+        private static TimeSpan? LivePosition(
+            GlobalSystemMediaTransportControlsSessionPlaybackInfo info,
+            GlobalSystemMediaTransportControlsSessionTimelineProperties? timeline)
+        {
+            // Players without a timeline leave the update time at its default, in 1601.
+            if (timeline == null || timeline.LastUpdatedTime.Year < 2000)
+            {
+                return null;
+            }
+            var age = DateTimeOffset.UtcNow - timeline.LastUpdatedTime;
+            var live = timeline.Position + age * (info.PlaybackRate ?? 1);
+            return timeline.EndTime > TimeSpan.Zero && live > timeline.EndTime ? timeline.EndTime : live;
         }
 
         public async Task<bool> PauseAsync() => await session.TryPauseAsync();
