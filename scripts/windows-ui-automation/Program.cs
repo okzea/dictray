@@ -923,6 +923,7 @@ internal static class UiAutomationActions
             System.Threading.Thread.Sleep(ClipboardSettleDelayMs);
             clipboardSetMs = clipboardSetTimer.ElapsedMilliseconds;
             var pasteTimer = Stopwatch.StartNew();
+            ReleaseHeldModifiers();
             SendPasteShortcut();
             lastPasteAt = Environment.TickCount64;
             // A deferred restore already leaves the target time to read the
@@ -1123,6 +1124,45 @@ internal static class UiAutomationActions
 
     private readonly record struct ClipboardRestoreResult(int Attempts, bool Success, string? Error);
 
+    /// <summary>
+    /// Waits until the user lets go of Ctrl, Shift, Alt and Win. Text is ready so
+    /// soon after the submit shortcut that its keys can still be down, and they
+    /// combine with ours: Enter arrives as Shift+Enter, which chat apps take as a
+    /// new line instead of sending. Keys still down at the limit are
+    /// released here; doing that at once would let the rest of a held shortcut
+    /// reach the target, or match another one.
+    /// </summary>
+    private static void ReleaseHeldModifiers()
+    {
+        var timer = Stopwatch.StartNew();
+        while (ModifierKeys.Any(IsKeyDown))
+        {
+            if (timer.ElapsedMilliseconds < HeldModifiersLimitMs)
+            {
+                System.Threading.Thread.Sleep(5);
+                continue;
+            }
+
+            foreach (var key in ModifierKeys.Where(IsKeyDown))
+            {
+                // Without the extended flag, a right Ctrl or Alt is released as the left one.
+                var extended = key is 0xA3 or 0xA5 or 0x5B or 0x5C ? KeyeventfExtendedKey : 0u;
+                keybd_event(key, 0, KeyeventfKeyup | extended, UIntPtr.Zero);
+            }
+            return;
+        }
+    }
+
+    private const int HeldModifiersLimitMs = 1000;
+
+    // Left and right Shift, Ctrl and Alt, then left and right Win.
+    private static readonly ushort[] ModifierKeys = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C];
+
+    private static bool IsKeyDown(ushort virtualKey) => (GetAsyncKeyState(virtualKey) & 0x8000) != 0;
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int virtualKey);
+
     private static void SendPasteShortcut()
     {
         var inputs = new[]
@@ -1170,6 +1210,7 @@ internal static class UiAutomationActions
     }
 
     private const int InputKeyboard = 1;
+    private const uint KeyeventfExtendedKey = 0x0001;
     private const uint KeyeventfKeyup = 0x0002;
     private const ushort VkControl = 0x11;
     private const ushort VkV = 0x56;
@@ -1236,6 +1277,7 @@ internal static class UiAutomationActions
         var trimmed = text.Trim();
         if (SpecialKeyCodes.TryGetValue(trimmed, out var virtualKey))
         {
+            ReleaseHeldModifiers();
             keybd_event(virtualKey, 0, 0, UIntPtr.Zero);
             keybd_event(virtualKey, 0, KeyeventfKeyup, UIntPtr.Zero);
             return;
