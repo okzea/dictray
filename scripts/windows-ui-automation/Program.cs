@@ -500,16 +500,18 @@ internal static class WindowCatalog
         return matches[Math.Min(index, matches.Count - 1)];
     }
 
-    public static void BringToFront(WindowMatch window)
+    /// <summary>Returns false when the window was already in front.</summary>
+    public static bool BringToFront(WindowMatch window)
     {
         if (window.Handle == GetForegroundWindow())
         {
-            return;
+            return false;
         }
 
         var command = IsIconic(window.Handle) ? SwRestore : SwShow;
         ShowWindow(window.Handle, command);
         SetForegroundWindow(window.Handle);
+        return true;
     }
 
     private static IEnumerable<WindowMatch> EnumerateVisibleWindows()
@@ -826,8 +828,10 @@ internal static class UiAutomationActions
         }
 
         var focusTimer = Stopwatch.StartNew();
-        WindowCatalog.BringToFront(window);
-        System.Threading.Thread.Sleep(FocusSettleDelayMs);
+        if (WindowCatalog.BringToFront(window))
+        {
+            System.Threading.Thread.Sleep(FocusSettleDelayMs);
+        }
         var focusMs = focusTimer.ElapsedMilliseconds;
 
         System.Windows.Forms.IDataObject? previousClipboard = null;
