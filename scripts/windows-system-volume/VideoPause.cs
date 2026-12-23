@@ -14,7 +14,8 @@ internal sealed record MediaSnapshot(
     /// can be minutes ago. Null when the player gives no usable timeline.
     /// </summary>
     TimeSpan? LivePosition = null,
-    DateTimeOffset UpdatedAt = default);
+    DateTimeOffset UpdatedAt = default,
+    double PlaybackRate = 1);
 
 internal sealed record AppWindow(uint ProcessId, string ProcessName, string Title);
 
@@ -134,9 +135,14 @@ internal static class VideoRules
     public static bool Moved(MediaSnapshot before, MediaSnapshot paused, TimeSpan pauseTook)
     {
         // Same update time: the player has not reported where it stopped yet.
-        return before.LivePosition is { } expected
-            && paused.UpdatedAt != before.UpdatedAt
-            && (paused.Position - expected).Duration() > TimeSpan.FromSeconds(2) + pauseTook * 2;
+        if (before.LivePosition is not { } expected || paused.UpdatedAt == before.UpdatedAt)
+        {
+            return false;
+        }
+        // The video played on until the pause landed.
+        var tolerance = TimeSpan.FromSeconds(2);
+        return paused.Position < expected - tolerance
+            || paused.Position > expected + pauseTook * Math.Max(before.PlaybackRate, 0) + tolerance;
     }
 
     /// <summary>

@@ -298,6 +298,10 @@ Case("only a position reported since the pause tells a move", () =>
     Is(VideoRules.Moved(before with { LivePosition = null }, paused with { UpdatedAt = at.AddSeconds(280) }, TimeSpan.Zero), false, "no timeline");
     var late = paused with { UpdatedAt = at.AddSeconds(281), Position = TimeSpan.FromSeconds(303) };
     Is(VideoRules.Moved(before, late, TimeSpan.FromSeconds(1)), false, "played on until a slow pause");
+    var fast = before with { PlaybackRate = 4 };
+    var fastLate = late with { Position = TimeSpan.FromSeconds(304.8) };
+    Is(VideoRules.Moved(fast, fastLate, TimeSpan.FromSeconds(1.2)), false, "played on at 4x until a slow pause");
+    Is(VideoRules.Moved(fast, fastLate with { Position = TimeSpan.FromSeconds(310) }, TimeSpan.FromSeconds(1.2)), true, "skipped at 4x");
 });
 
 void Recorded(string name, Action<string> body) => Case(name, () =>

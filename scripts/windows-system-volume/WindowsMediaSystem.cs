@@ -124,7 +124,8 @@ internal sealed class WindowsMediaSystem : IMediaSystem
                     info.Controls?.IsPauseEnabled == true,
                     timeline?.Position ?? TimeSpan.Zero,
                     LivePosition(info, timeline),
-                    timeline?.LastUpdatedTime ?? default);
+                    timeline?.LastUpdatedTime ?? default,
+                    info.PlaybackRate ?? 1);
             }
             catch
             {
