@@ -6919,7 +6919,7 @@ async function captureFocusedWindowContext() {
 }
 
 async function getFocusedWindowSnapshot() {
-  const windowsResult = await uiAutomation.listWindows({ limit: 32 })
+  const windowsResult = await uiAutomation.listWindows({ limit: 32, focusedOnly: true })
   return Array.isArray(windowsResult?.windows)
     ? windowsResult.windows.find((window) => window?.focused) || windowsResult.windows[0] || null
     : null

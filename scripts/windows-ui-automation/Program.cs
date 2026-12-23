@@ -80,7 +80,7 @@ internal static class Program
 
     private static int HandleListWindows(ListWindowsRequest request)
     {
-        var windows = WindowCatalog.ListWindows(request.Selector, request.Limit);
+        var windows = WindowCatalog.ListWindows(request.Selector, request.Limit, request.FocusedOnly ?? false);
         return WriteJson(new
         {
             ok = true,
@@ -316,7 +316,7 @@ internal static class Program
 
     private static object BuildListWindowsResponse(ListWindowsRequest request)
     {
-        var windows = WindowCatalog.ListWindows(request.Selector, request.Limit);
+        var windows = WindowCatalog.ListWindows(request.Selector, request.Limit, request.FocusedOnly ?? false);
         return new
         {
             ok = true,
@@ -429,6 +429,8 @@ internal sealed class ListWindowsRequest
 {
     public UiSelector? Selector { get; init; }
     public int? Limit { get; init; }
+    /// <summary>Return only the foreground window; every window when there is none.</summary>
+    public bool? FocusedOnly { get; init; }
 }
 
 internal sealed class SnapshotRequest
@@ -469,8 +471,19 @@ internal static class WindowCatalog
     private const int SwShow = 5;
     private const int SwRestore = 9;
 
-    public static List<object> ListWindows(UiSelector? selector, int? limit)
+    public static List<object> ListWindows(UiSelector? selector, int? limit, bool focusedOnly = false)
     {
+        if (focusedOnly)
+        {
+            // No foreground window (mid-switch) falls through to the full list, so
+            // the caller never mistakes it for a match.
+            var foreground = BuildWindowMatch(GetForegroundWindow());
+            if (foreground is not null && SelectorMatcher.MatchesWindow(foreground, selector))
+            {
+                return [SnapshotBuilder.BuildWindow(foreground)];
+            }
+        }
+
         var max = ClampLimit(limit, 24);
         var windows = EnumerateVisibleWindows()
             .Where((window) => SelectorMatcher.MatchesWindow(window, selector))
@@ -486,6 +499,16 @@ internal static class WindowCatalog
         if (SelectorMatcher.IsEmpty(selector))
         {
             return current == IntPtr.Zero ? null : BuildWindowMatch(current);
+        }
+
+        // A handle names one window: check it directly instead of walking them all.
+        if ((selector?.Index ?? 0) == 0 && TryParseHandle(selector?.Hwnd, out var handle) && IsWindowVisible(handle))
+        {
+            var direct = BuildWindowMatch(handle);
+            if (direct is not null && !string.IsNullOrWhiteSpace(direct.Title) && SelectorMatcher.MatchesWindow(direct, selector))
+            {
+                return direct;
+            }
         }
 
         var matches = EnumerateVisibleWindows()
@@ -511,6 +534,20 @@ internal static class WindowCatalog
         var command = IsIconic(window.Handle) ? SwRestore : SwShow;
         ShowWindow(window.Handle, command);
         SetForegroundWindow(window.Handle);
+        return true;
+    }
+
+    private static bool TryParseHandle(string? text, out IntPtr handle)
+    {
+        handle = IntPtr.Zero;
+        var value = (text ?? "").Trim();
+        if (!value.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+            || !long.TryParse(value[2..], System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out var raw)
+            || raw == 0)
+        {
+            return false;
+        }
+        handle = new IntPtr(raw);
         return true;
     }
 
