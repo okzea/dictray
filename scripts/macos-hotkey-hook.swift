@@ -569,6 +569,15 @@ func handleUiAutomationCommand(_ command: String) {
     exit(0)
   }
 
+  // The window titles of one app, by bundle id: tells which tab a browser shows.
+  if command == "window-titles" {
+    let bundleId = CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : ""
+    let apps = accessibilityTrusted() ? NSRunningApplication.runningApplications(withBundleIdentifier: bundleId) : []
+    let titles = apps.flatMap(appWindows).map { jsonString(compact(axString($0, kAXTitleAttribute))) }
+    print("{\"ok\":true,\"titles\":[\(titles.joined(separator: ","))]}")
+    exit(0)
+  }
+
   if command == "paste-shortcut" {
     let processName = CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : ""
     let app = runningApp(named: processName) ?? NSWorkspace.shared.frontmostApplication

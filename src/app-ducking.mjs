@@ -134,11 +134,15 @@ export const WindowsAppDuckingBridge = AppDuckingHelperBridge
  * System Audio Recording permission on macOS, helper missing) ducks the system
  * volume instead, until the last holder leaves; the next duck tries per-app
  * again.
+ *
+ * `videos` (macOS; the Windows helper does it itself) pauses the playing video
+ * once everything is ducked, and resumes it with the volume.
  */
 export class AppDuckCoordinator {
-  constructor({ bridge, fallback = null, logger = () => {} } = {}) {
+  constructor({ bridge, fallback = null, videos = null, logger = () => {} } = {}) {
     this.bridge = bridge
     this.fallback = fallback
+    this.videos = videos
     this.fallbackActive = false
     this.logger = logger
     this.holders = new Map()
@@ -219,6 +223,22 @@ export class AppDuckCoordinator {
 
   async apply() {
     const target = this.holders.size ? Math.min(...this.holders.values()) : null
+    if (target === null || target >= 1) {
+      // Together, so the video fades back up with everything else.
+      const resumed = this.videos?.resume()
+      try {
+        await this.applyLevel(target)
+      } finally {
+        await resumed
+      }
+      return
+    }
+    await this.applyLevel(target)
+    // Not before: the helper checks its permission by listening to what plays.
+    this.videos?.begin()
+  }
+
+  async applyLevel(target) {
     if (this.fallbackActive) {
       if (target === null) {
         this.fallbackActive = false

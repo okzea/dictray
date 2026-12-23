@@ -80,6 +80,8 @@ import { SystemVolumeBridge, SYSTEM_VOLUME_HELPER } from '../src/system-volume.m
 import { VolumeDuckCoordinator } from '../src/volume-ducking.mjs'
 import { AppDuckCoordinator, AppDuckingHelperBridge } from '../src/app-ducking.mjs'
 import { UiAutomationBridge } from '../src/ui-automation.mjs'
+import { macosWindowTitles } from '../src/macos-ui-automation.mjs'
+import { MacosVideoPauser } from '../src/macos-video-pause.mjs'
 
 const HOST_RUNTIME = await loadHostRuntime()
 const {
@@ -8807,6 +8809,9 @@ async function bootstrap() {
         logger: (message) => console.log(message)
       }),
       fallback: systemVolumeDucking,
+      videos: process.platform === 'darwin'
+        ? new MacosVideoPauser({ windowTitles: macosWindowTitles, logger: (message) => console.log(message) })
+        : null,
       logger: (message) => console.log(message)
     })
     : systemVolumeDucking
