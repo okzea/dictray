@@ -2,6 +2,7 @@ import crypto from 'node:crypto'
 import dgram from 'node:dgram'
 import http from 'node:http'
 import os from 'node:os'
+import { sanitizeDeviceName } from './device-name.mjs'
 import { defaultScanAddresses, openMessageStream, postMessage, readJsonBody, scanTargets } from './nearby-link.mjs'
 
 const PROTOCOL = 'dictray.nearby-ducking'
@@ -345,11 +346,12 @@ export class NearbyDuckingService {
       ping.unref?.()
       this.streams.add(response)
       this.stopLink()
-      this.logger(`[dictray] ${message.deviceName || remote.address} linked to this device.`)
+      const peerName = sanitizeDeviceName(message.deviceName, remote.address)
+      this.logger(`[dictray] ${peerName} linked to this device.`)
       response.on('close', () => {
         clearInterval(ping)
         this.streams.delete(response)
-        this.logger(`[dictray] ${message.deviceName || remote.address} unlinked.`)
+        this.logger(`[dictray] ${peerName} unlinked.`)
         this.scheduleLink(LINK_BACKOFF_MS[0])
       })
       return
@@ -822,7 +824,7 @@ export class NearbyDuckingService {
     const event = {
       eventId: String(message.eventId || '').trim(),
       deviceId: String(message.deviceId || '').trim(),
-      deviceName: String(message.deviceName || '').trim(),
+      deviceName: sanitizeDeviceName(message.deviceName),
       address: String(remote?.address || '').trim(),
       level: clampUnitInterval(message.level, this.getDuckingLevel()),
       receivedAt: nowMs(),
@@ -937,6 +939,7 @@ export class NearbyDuckingService {
   handlePairingOffer(message, remote, tcpTarget = '') {
     const pairingId = String(message?.pairingId || '').trim()
     const deviceId = String(message?.deviceId || '').trim()
+    const peerDeviceName = sanitizeDeviceName(message?.deviceName)
     const publicKey = String(message?.publicKey || '').trim()
     const expiresAt = Number(message?.expiresAt || 0)
     if (!pairingId || !deviceId || !publicKey || expiresAt <= nowMs()) {
@@ -945,7 +948,7 @@ export class NearbyDuckingService {
     this.pairingOffers.set(pairingId, {
       pairingId,
       deviceId,
-      deviceName: String(message?.deviceName || '').trim(),
+      deviceName: peerDeviceName,
       publicKey,
       expiresAt,
       address: String(remote?.address || '').trim(),
@@ -957,7 +960,7 @@ export class NearbyDuckingService {
     this.reportPairingEvent('offer-received', {
       pairingId,
       peerDeviceId: deviceId,
-      peerDeviceName: String(message?.deviceName || '').trim(),
+      peerDeviceName,
       address: String(remote?.address || '').trim()
     })
     this.sendPairRequestsForKnownOffers()
@@ -1021,6 +1024,7 @@ export class NearbyDuckingService {
     const pairing = this.pendingHostPairing
     const pairingId = String(message?.pairingId || '').trim()
     const joinDeviceId = String(message?.deviceId || '').trim()
+    const peerDeviceName = sanitizeDeviceName(message?.deviceName)
     const joinPublicKey = String(message?.publicKey || '').trim()
     const completed = this.completedHostPairing
     if (completed && completed.expiresAt > nowMs()
@@ -1037,7 +1041,7 @@ export class NearbyDuckingService {
     this.reportPairingEvent('request-received', {
       pairingId,
       peerDeviceId: joinDeviceId,
-      peerDeviceName: String(message?.deviceName || '').trim()
+      peerDeviceName
     })
 
     const expectedProof = pairProof(pairing.code, 'request', {
@@ -1104,14 +1108,14 @@ export class NearbyDuckingService {
     this.reportPairingEvent('accept-sent', {
       pairingId,
       peerDeviceId: joinDeviceId,
-      peerDeviceName: String(message?.deviceName || '').trim()
+      peerDeviceName
     })
     this.clearHostPairing()
     await this.onPairingComplete({
       role: 'host',
       sharedSecret,
       peerDeviceId: joinDeviceId,
-      peerDeviceName: String(message?.deviceName || '').trim()
+      peerDeviceName
     })
     return acceptMessage
   }
@@ -1120,6 +1124,7 @@ export class NearbyDuckingService {
     const pairing = this.pendingJoinPairing
     const pairingId = String(message?.pairingId || '').trim()
     const hostDeviceId = String(message?.deviceId || '').trim()
+    const peerDeviceName = sanitizeDeviceName(message?.deviceName)
     const hostPublicKey = String(message?.publicKey || '').trim()
     const joinDeviceId = String(message?.joinDeviceId || '').trim()
     if (!pairing || joinDeviceId !== this.config.deviceId || !pairingId || !hostDeviceId || !hostPublicKey) {
@@ -1129,7 +1134,7 @@ export class NearbyDuckingService {
     this.reportPairingEvent('accept-received', {
       pairingId,
       peerDeviceId: hostDeviceId,
-      peerDeviceName: String(message?.deviceName || '').trim()
+      peerDeviceName
     })
 
     const expectedProof = pairProof(pairing.code, 'accept', {
@@ -1154,12 +1159,12 @@ export class NearbyDuckingService {
       role: 'join',
       sharedSecret,
       peerDeviceId: hostDeviceId,
-      peerDeviceName: String(message?.deviceName || '').trim()
+      peerDeviceName
     })
     pairing.resolve({
       sharedSecret,
       peerDeviceId: hostDeviceId,
-      peerDeviceName: String(message?.deviceName || '').trim()
+      peerDeviceName
     })
   }
 }
