@@ -151,6 +151,7 @@ final class Ducker {
   // The tap has delivered sound during this duck, so the permission is there
   // and any later silence is real: a paused video keeps its output open.
   private var heard = false
+  private var lastCallbacks = 0
 
   // Shared with the IO thread; aligned 32-bit loads and stores are atomic on
   // the platforms this runs on.
@@ -379,14 +380,18 @@ final class Ducker {
   }
 
   private func watchdogTick() {
-    guard active, !heard else { return }
+    guard active else { return }
+    let stalled = callbacks == lastCallbacks
+    lastCallbacks = callbacks
     if peakInput > 0 {
       heard = true
       peakInput = 0
       silentSince = nil
       return
     }
-    guard othersPlaying() else {
+    // A stalled device replays nothing while the tap still mutes the apps, so
+    // that counts even after sound was heard.
+    guard stalled || !heard, othersPlaying() else {
       silentSince = nil
       return
     }
@@ -394,7 +399,9 @@ final class Ducker {
     let since = silentSince ?? now
     silentSince = since
     if now.timeIntervalSince(since) >= permissionProbeSeconds {
-      log("the tap reads silence while apps play (System Audio Recording permission?); restoring")
+      log(stalled
+        ? "the output device stopped while apps play; restoring"
+        : "the tap reads silence while apps play (System Audio Recording permission?); restoring")
       teardown()
     }
   }
