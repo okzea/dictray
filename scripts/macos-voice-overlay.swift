@@ -238,8 +238,13 @@ final class OverlayView: NSView {
     }
   }
 
+  /// Widget text is a label, not a sentence: no full stop at the end, even when
+  /// the tray's notice has one ("Dictation was cancelled."). An ellipsis stays.
   private func compactDetail(_ value: String, limit: Int = 48) -> String {
-    let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+    var text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+    if text.hasSuffix(".") && !text.hasSuffix("..") {
+      text = String(text.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
     if text.count <= limit {
       return text
     }

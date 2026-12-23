@@ -662,9 +662,17 @@ internal sealed class OverlayForm : Form
         return note.Length > 0 ? Compact(note) : "Ready";
     }
 
+    /// <summary>
+    /// Widget text is a label, not a sentence: no full stop at the end, even when
+    /// the tray's notice has one ("Dictation was cancelled."). An ellipsis stays.
+    /// </summary>
     private static string Compact(string value, int limit = 48)
     {
         var text = value.Trim();
+        if (text.EndsWith('.') && !text.EndsWith(".."))
+        {
+            text = text[..^1].TrimEnd();
+        }
         return text.Length <= limit ? text : text[..(limit - 1)].Trim() + "…";
     }
 
