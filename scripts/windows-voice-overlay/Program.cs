@@ -151,12 +151,16 @@ internal sealed class OverlayForm : Form
     // Waveform: a scrolling history of mic levels drawn as one flat, mirrored
     // white contour. Its right end is live: it follows the mic on every poll, and
     // every WaveSampleMs its value is committed to the history that scrolls left.
-    // Silence repaints nothing.
-    private const int WaveSamples = 30;
-    private const float WavePitch = 5f;
-    private const int WaveSampleMs = 120;
-    private const float WaveLiveEase = 0.65f;
-    private const float WaveTip = 9f;
+    // Silence repaints nothing. One sample per mic level (the capture reports
+    // every 50 ms) at a fine pitch, so speech enters as small steps rather than
+    // wide bumps; 60 x 2.5 px keeps the waveform 150 px wide and scrolls it at
+    // 50 px/s. The live tip is only 2 px: a wider flat tip moved as one block.
+    private const int WaveSamples = 60;
+    private const float WavePitch = 2.5f;
+    private const int WaveSampleMs = 50;
+    // The live tip reaches 85% of a new level on the first poll (two polls at 0.65).
+    private const float WaveLiveEase = 0.85f;
+    private const float WaveTip = 2f;
     private const double WaveSilence = 0.08;
     private static readonly Color WaveColor = Color.FromArgb(236, 236, 236);
     private static readonly Color WaveRestColor = Color.FromArgb(72, 72, 72);
@@ -427,7 +431,7 @@ internal sealed class OverlayForm : Form
         var width = TitleX + _measuredTextWidth + PadX;
         if (IsListening())
         {
-            width += TextWaveGap + WaveSamples * (int)WavePitch;
+            width += TextWaveGap + (int)(WaveSamples * WavePitch);
         }
         return Math.Max(MinWidth, width);
     }
