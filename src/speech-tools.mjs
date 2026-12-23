@@ -1367,8 +1367,8 @@ export class SpeechTools {
         language: String(payload.language || 'en'),
         usedVadFallback: Boolean(payload?.usedVadFallback),
         timingsMs: {
-          normalize: 0,
-          transcribe: nowMs(transcribeStarted),
+          normalize: Number(payload?.timingsMs?.normalize || 0),
+          transcribe: Number(payload?.timingsMs?.transcribe || nowMs(transcribeStarted)),
           total: nowMs(started)
         }
       }

@@ -13,6 +13,7 @@ import { buildCallNotesHookPayload, normalizeCallNotesHookCommand, runCallNotesH
 import { createCaptureBridge } from '../src/capture-bridge.mjs'
 import { createDiagnosticsLog } from '../src/diagnostics-log.mjs'
 import { createEarconPlayer } from '../src/earcon-player.mjs'
+import { buildDictationSteps, renderTimingTimeline } from '../src/timing-timeline.mjs'
 import {
   CONTROL_ERROR_BUSY,
   CONTROL_ERROR_NOT_READY,
@@ -249,6 +250,8 @@ let uiAutomation = null
 let captureBridge = null
 let earconPlayer = null
 let captureRecordingPhase = 'idle'
+// performance.now() when the recorder last stopped, for the timing log.
+let captureStoppedAt = null
 let stateDir = ''
 let traySettingsPath = ''
 let speechPreferencesPath = ''
@@ -487,21 +490,6 @@ function compactText(value, limit = 88) {
 
 function supportsAnsiTimingLogs() {
   return Boolean(process?.stdout?.isTTY) && process.env.NO_COLOR === undefined
-}
-
-function colorTimingText(text, colorName) {
-  if (!supportsAnsiTimingLogs()) {
-    return text
-  }
-
-  const code = colorName === 'green'
-    ? '\u001b[32m'
-    : colorName === 'orange'
-      ? '\u001b[33m'
-      : colorName === 'red'
-        ? '\u001b[31m'
-        : ''
-  return code ? `${code}${text}\u001b[0m` : text
 }
 
 function isGnomeSession() {
@@ -2505,23 +2493,6 @@ function stopWindowsTrayBridge() {
     // best-effort — the process is exiting
   }
   stopWindowsOnboardingWindow()
-}
-
-function timingColor(value, warnMs, badMs) {
-  const durationMs = Number(value || 0)
-  if (durationMs >= badMs) {
-    return 'red'
-  }
-  if (durationMs >= warnMs) {
-    return 'orange'
-  }
-  return 'green'
-}
-
-function formatTimingLine(label, value, warnMs, badMs) {
-  const durationMs = Number(value || 0)
-  const text = `- ${label}: ${durationMs}ms`
-  return colorTimingText(text, timingColor(durationMs, warnMs, badMs))
 }
 
 function audioExtensionForMimeType(value) {
@@ -6862,12 +6833,11 @@ function formatTargetWindow(windowContext) {
   return title || processName || ''
 }
 
-async function captureFocusedWindowContext() {
-  const windowsResult = await uiAutomation.listWindows({ limit: 32 })
-  const focusedWindow = Array.isArray(windowsResult?.windows)
-    ? windowsResult.windows.find((window) => window?.focused) || windowsResult.windows[0]
-    : null
-
+// `readContent` also reads the window's visible text, which only the rewrite
+// prompt uses. The target app answers that read, so a busy one can take seconds,
+// and the insert waits for it.
+async function captureFocusedWindowContext({ readContent = true } = {}) {
+  const focusedWindow = await getFocusedWindowSnapshot()
   if (!focusedWindow) {
     return null
   }
@@ -6882,15 +6852,17 @@ async function captureFocusedWindowContext() {
         }
 
   let snapshotResult = null
-  try {
-    snapshotResult = await uiAutomation.snapshot({
-      window: selector,
-      maxDepth: 2,
-      maxNodes: 60,
-      searchLimit: 160
-    })
-  } catch {
-    snapshotResult = null
+  if (readContent) {
+    try {
+      snapshotResult = await uiAutomation.snapshot({
+        window: selector,
+        maxDepth: 2,
+        maxNodes: 60,
+        searchLimit: 160
+      })
+    } catch {
+      snapshotResult = null
+    }
   }
 
   const target = snapshotResult?.target
@@ -7183,39 +7155,15 @@ async function insertText(text, windowContext, options = {}) {
 }
 
 function logDictationTiming(payload) {
-  const lines = [
-    `[dictray] Timing (${String(payload?.outputMethod || 'none')})`,
-    formatTimingLine('record', payload?.recordingMs, 5000, 12000),
-    formatTimingLine('stt', payload?.sttMs, 250, 500),
-    formatTimingLine('rewrite', payload?.rewriteMs, 400, 900),
-    formatTimingLine('insert', payload?.insertMs, 250, 450),
-    formatTimingLine('total', payload?.totalMs, 900, 1600)
-  ]
-
-  if (payload?.insertDetailMs) {
-    lines.push('  insert breakdown:')
-    lines.push(`  ${formatTimingLine('wait', payload.insertDetailMs.waitTarget, 100, 250).slice(2)}`)
-    lines.push(`  ${formatTimingLine('helper', payload.insertDetailMs.helper, 250, 450).slice(2)}`)
-    lines.push(`  ${formatTimingLine('clipboard', payload.insertDetailMs.clipboard, 40, 100).slice(2)}`)
-    lines.push(`  ${formatTimingLine('enter', payload.insertDetailMs.enter, 30, 80).slice(2)}`)
-    if (payload.insertDetailMs.helperDetail) {
-      const helperDetail = payload.insertDetailMs.helperDetail
-      lines.push('  helper breakdown:')
-      lines.push(`  ${formatTimingLine('total', helperDetail.total, 250, 450).slice(2)}`)
-      lines.push(`  ${formatTimingLine('window', helperDetail.windowResolve, 20, 60).slice(2)}`)
-      lines.push(`  ${formatTimingLine('element', helperDetail.elementResolve, 20, 60).slice(2)}`)
-      lines.push(`  ${formatTimingLine('focus', helperDetail.action?.focus || helperDetail.action?.focusWindow || 0, 40, 90).slice(2)}`)
-      lines.push(`  ${formatTimingLine('clipboard set', helperDetail.action?.clipboardSet || 0, 30, 70).slice(2)}`)
-      lines.push(`  ${formatTimingLine('paste', helperDetail.action?.paste || 0, 80, 140).slice(2)}`)
-      lines.push(`  ${formatTimingLine('clipboard preserve', helperDetail.action?.clipboardPreserve ?? helperDetail.action?.clipboardRestore ?? 0, 50, 100).slice(2)}`)
-    }
-  }
-
-  if (payload?.note) {
-    lines.push(`- note: ${compactText(payload.note, 100)}`)
-  }
-
-  console.log(lines.join('\n'))
+  console.log(renderTimingTimeline({
+    ...buildDictationSteps(payload),
+    recordingMs: payload.recordingMs,
+    method: String(payload.outputMethod || 'none'),
+    note: payload.note ? compactText(payload.note, 100) : ''
+  }, {
+    color: supportsAnsiTimingLogs(),
+    columns: process.stdout.columns || 100
+  }))
 }
 
 // `control` is set when the turn belongs to a control pipe client: the text
@@ -7242,6 +7190,8 @@ async function processAudioSubmission(payload = {}, { control = null } = {}) {
   activeSubmission = submission
   const signal = submission.controller.signal
   const startedAt = performance.now()
+  const marks = { stop: captureStoppedAt ?? undefined, submit: startedAt }
+  captureStoppedAt = null
   const recordingMs = Number.isFinite(payload?.recordingMs) ? Math.max(0, Math.round(Number(payload.recordingMs))) : 0
   const audioBytes = payload?.audioBytes instanceof Uint8Array
     ? payload.audioBytes
@@ -7270,6 +7220,7 @@ async function processAudioSubmission(payload = {}, { control = null } = {}) {
     })
 
     const sttStartedAt = performance.now()
+    marks.stt = sttStartedAt
     await waitForPendingSttWarmup(signal)
     throwIfSubmissionCancelled(submission)
     let transcribePayload
@@ -7365,7 +7316,9 @@ async function processAudioSubmission(payload = {}, { control = null } = {}) {
       }
     }
 
+    marks.context = performance.now()
     const windowContext = await contextPromise.catch(() => null)
+    const contextMs = nowMs(marks.context)
     throwIfSubmissionCancelled(submission)
     updateVoiceState({
       phase: rewriteForSubmission ? 'rewriting' : (process.platform === 'darwin' ? 'transcribing' : 'inserting'),
@@ -7382,6 +7335,7 @@ async function processAudioSubmission(payload = {}, { control = null } = {}) {
 
     if (rewriteForSubmission) {
       const rewriteStartedAt = performance.now()
+      marks.rewrite = rewriteStartedAt
       try {
         const rewritten = await rewriteTranscript(transcript, windowContext, { signal })
         throwIfSubmissionCancelled(submission)
@@ -7401,12 +7355,15 @@ async function processAudioSubmission(payload = {}, { control = null } = {}) {
     throwIfSubmissionCancelled(submission)
     let insertResult
     let insertMs = 0
+    let focusMs = 0
     if (control) {
       // The pipe client inserts the text itself; nothing is pasted, copied
       // or typed here.
       insertResult = { ok: true, method: 'control-pipe', timingsMs: null }
     } else {
+      marks.focus = performance.now()
       const focusedWindowForInsert = await waitForTargetWindowFocus(windowContext, submission)
+      focusMs = nowMs(marks.focus)
       throwIfSubmissionCancelled(submission)
       const insertState = {
         transcript,
@@ -7432,6 +7389,7 @@ async function processAudioSubmission(payload = {}, { control = null } = {}) {
       }
 
       const insertStartedAt = performance.now()
+      marks.insert = insertStartedAt
       insertResult = await insertText(finalText, windowContext, {
         signal,
         pressEnterAfterInsert: pressEnterAfterInsertForSubmission
@@ -7473,13 +7431,17 @@ async function processAudioSubmission(payload = {}, { control = null } = {}) {
     }
 
     logDictationTiming({
+      marks,
       recordingMs,
-      sttMs: Number(transcribePayload?.timingsMs?.total || sttMs),
+      sttMs,
+      sttDetail: transcribePayload?.timingsMs || null,
+      contextMs,
       rewriteMs,
+      focusMs,
       insertMs,
+      insertDetail: insertResult.timingsMs || null,
       totalMs,
       outputMethod: insertResult.method,
-      insertDetailMs: insertResult.timingsMs || null,
       note
     })
 
@@ -7523,13 +7485,14 @@ async function processAudioSubmission(payload = {}, { control = null } = {}) {
 }
 
 function beginTurnContextCapture({ defer = false } = {}) {
+  const readContent = controlCapture?.refine ?? rewriteEnabled
   const capturePromise = defer
     ? new Promise((resolve) => {
         setImmediate(() => {
-          resolve(captureFocusedWindowContext())
+          resolve(captureFocusedWindowContext({ readContent }))
         })
       })
-    : captureFocusedWindowContext()
+    : captureFocusedWindowContext({ readContent })
 
   const contextHandle = {
     promise: capturePromise
@@ -8200,6 +8163,7 @@ async function handleCaptureBackendEvent(message = {}) {
         if (nextPhase === 'listening' && captureRecordingPhase !== 'listening') {
           maybePlayCaptureEarcon('listen')
         } else if (nextPhase === 'processing' && captureRecordingPhase === 'listening') {
+          captureStoppedAt = performance.now()
           maybePlayCaptureEarcon('submit')
         }
       }
