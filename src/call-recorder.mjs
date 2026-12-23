@@ -7,7 +7,7 @@
 // segment N of each track covers the same span of the call.
 
 import { spawn as nodeSpawn } from 'node:child_process'
-import { appendFile, readFile, unlink, writeFile } from 'node:fs/promises'
+import { appendFile, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import readline from 'node:readline'
 
@@ -32,6 +32,15 @@ export function normalizeCallSegmentSeconds(value) {
 // text ("Thank you.") on near-silence.
 export const CALL_MIN_SPEECH_RMS = 0.003
 const STOP_TIMEOUT_MS = 10000
+// A recorder can run for a whole call and pick up nothing: wrong device, a
+// missing permission (macOS then delivers silence), a call taken on another
+// device. A side never heard is reported sooner than one that went quiet,
+// which may just be listening.
+export const CALL_NEVER_HEARD_WARNING_MS = 2 * 60 * 1000
+export const CALL_WENT_QUIET_WARNING_MS = 5 * 60 * 1000
+const SILENCE_CHECK_INTERVAL_MS = 10000
+// Speech stays clear at this rate, at about 20 MB per hour and track.
+const KEPT_AUDIO_BITRATE = '48k'
 // A Me line is the speakers' echo when this share of its words appears in
 // Them's text from the same or a neighbouring segment.
 export const CALL_ECHO_WORD_SHARE = 0.8
@@ -44,6 +53,13 @@ export const CALL_TRACKS = [
   { id: 'me', label: 'Me' },
   { id: 'them', label: 'Them' }
 ]
+
+const TRACK_SOURCES = { me: 'your mic', them: 'the other side' }
+
+// "your mic", "the other side" or both, for messages.
+export function describeCallTracks(tracks) {
+  return tracks.map((track) => TRACK_SOURCES[track] || track).join(' or ')
+}
 
 export function segmentIndexFromPath(filePath) {
   const match = SEGMENT_FILE_PATTERN.exec(String(filePath || ''))
@@ -172,6 +188,74 @@ export function systemRecorderArgs({ sessionDir, segmentSeconds }) {
   return ['--out-dir', sessionDir, '--segment-seconds', String(segmentSeconds), '--prefix', 'them']
 }
 
+export function joinAudioArgs({ listPath, outPath }) {
+  return [
+    '-hide_banner',
+    '-loglevel', 'error',
+    '-y',
+    '-f', 'concat',
+    '-i', listPath,
+    '-c:a', 'aac',
+    '-b:a', KEPT_AUDIO_BITRATE,
+    '-f', 'ipod',
+    outPath
+  ]
+}
+
+function runToExit(spawn, command, args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { stdio: ['ignore', 'ignore', 'pipe'] })
+    let stderr = ''
+    child.stderr?.on('data', (chunk) => {
+      stderr = `${stderr}${chunk}`.slice(-2000)
+    })
+    child.once('error', reject)
+    child.once('close', (code) => {
+      if (code === 0) {
+        resolve()
+      } else {
+        reject(new Error(stderr.trim() || `ffmpeg exited with code ${code}`))
+      }
+    })
+  })
+}
+
+// Joins each track's kept segments into me.m4a and them.m4a. The segments are
+// deleted only once their joined file is in place, so a failure or a quit
+// halfway loses no audio. Returns the files written.
+export async function joinCallAudio({ sessionDir, ffmpegBin = 'ffmpeg', spawn = nodeSpawn }) {
+  const names = await readdir(sessionDir)
+  const written = []
+  for (const { id } of CALL_TRACKS) {
+    const segments = names.filter((name) => name.startsWith(`${id}-`) && segmentIndexFromPath(name) >= 0).sort()
+    if (!segments.length) {
+      continue
+    }
+    const listPath = path.join(sessionDir, `${id}-segments.txt`)
+    const partialPath = path.join(sessionDir, `${id}.m4a.partial`)
+    const outPath = path.join(sessionDir, `${id}.m4a`)
+    try {
+      // Bare file names: ffmpeg resolves them from the list's own folder.
+      await writeFile(listPath, segments.map((name) => `file '${name}'\n`).join(''), 'utf8')
+      await runToExit(spawn, ffmpegBin, joinAudioArgs({ listPath, outPath: partialPath }))
+      if (!(await stat(partialPath)).size) {
+        throw new Error(`The joined ${id} audio is empty.`)
+      }
+      await rename(partialPath, outPath)
+      written.push(outPath)
+      await Promise.all(segments.map((name) => unlink(path.join(sessionDir, name)).catch(() => {})))
+    } finally {
+      await unlink(listPath).catch(() => {})
+      await unlink(partialPath).catch(() => {})
+    }
+  }
+  return written
+}
+
+function emptyTrackStats() {
+  return { segments: 0, quiet: 0, empty: 0, lines: 0, peakRms: 0 }
+}
+
 export function createCallRecorder({
   sessionDir,
   ffmpegBin = 'ffmpeg',
@@ -186,7 +270,8 @@ export function createCallRecorder({
   // listeners such as call plugins.
   onEntry = () => {},
   spawn = nodeSpawn,
-  now = Date.now
+  now = Date.now,
+  silenceCheckIntervalMs = SILENCE_CHECK_INTERVAL_MS
 }) {
   const state = {
     phase: 'idle',
@@ -197,6 +282,13 @@ export function createCallRecorder({
     errors: [],
     // Tracks whose recorder failed to start or died during the call.
     failedTracks: [],
+    // Tracks still recording that have had no speech for too long.
+    silentTracks: [],
+    // What became of each track's segments, to tell a quiet recording from
+    // speech the model returned nothing for.
+    trackStats: { me: emptyTrackStats(), them: emptyTrackStats() },
+    // The system audio helper's own summary of the call.
+    systemAudio: null,
     transcriptPath: ''
   }
   // Each transcribed segment is appended here before its audio is deleted,
@@ -205,6 +297,10 @@ export function createCallRecorder({
   const entries = []
   const seenSegments = new Set()
   const processes = new Map()
+  const lastHeardAt = new Map()
+  let silenceTimer = null
+  // Both sides of a call speak the same language most of the time.
+  let lastLanguage = ''
   let queue = Promise.resolve()
 
   function notify() {
@@ -216,7 +312,13 @@ export function createCallRecorder({
   }
 
   function snapshot() {
-    return { ...state, errors: [...state.errors], failedTracks: [...state.failedTracks] }
+    return {
+      ...state,
+      errors: [...state.errors],
+      failedTracks: [...state.failedTracks],
+      silentTracks: [...state.silentTracks],
+      trackStats: { me: { ...state.trackStats.me }, them: { ...state.trackStats.them } }
+    }
   }
 
   function recordError(message) {
@@ -229,6 +331,31 @@ export function createCallRecorder({
       state.failedTracks.push(track)
     }
     recordError(message)
+  }
+
+  function markHeard(track) {
+    lastHeardAt.set(track, now())
+    state.silentTracks = state.silentTracks.filter((item) => item !== track)
+  }
+
+  function checkSilence() {
+    // Audio still waiting for its transcription is not silence.
+    if (state.phase !== 'recording' || state.segmentsDone < state.segmentsQueued) {
+      return
+    }
+    const silent = CALL_TRACKS.map((track) => track.id).filter((track) => {
+      if (state.failedTracks.includes(track)) {
+        return false
+      }
+      const heardAt = lastHeardAt.get(track)
+      return heardAt === undefined
+        ? now() - state.startedAt >= CALL_NEVER_HEARD_WARNING_MS
+        : now() - heardAt >= CALL_WENT_QUIET_WARNING_MS
+    })
+    if (silent.join() !== state.silentTracks.join()) {
+      state.silentTracks = silent
+      notify()
+    }
   }
 
   // A Me entry echoing what Them said is not passed on. Only Them entries
@@ -260,14 +387,25 @@ export function createCallRecorder({
   async function transcribeSegment(track, index, filePath) {
     try {
       const audio = await readFile(filePath)
-      if (wavRms(audio) >= minSpeechRms) {
-        const result = await transcribe(audio, 'audio/wav')
+      const stats = state.trackStats[track]
+      const rms = wavRms(audio)
+      stats.segments += 1
+      stats.peakRms = Math.max(stats.peakRms, rms)
+      if (rms < minSpeechRms) {
+        stats.quiet += 1
+      } else {
+        const result = await transcribe(audio, 'audio/wav', { languageHint: lastLanguage })
         const text = String(result?.transcript || '').trim()
         if (text) {
           const entry = { track, index, startSeconds: index * segmentSeconds, text }
           await appendFile(progressPath, `${JSON.stringify(entry)}\n`, 'utf8')
           entries.push(entry)
+          stats.lines += 1
+          lastLanguage = String(result?.language || '') || lastLanguage
+          markHeard(track)
           emitEntry(entry)
+        } else {
+          stats.empty += 1
         }
       }
       if (!keepAudio) {
@@ -333,8 +471,14 @@ export function createCallRecorder({
         enqueueSegment('them', String(event.path))
       } else if (event?.type === 'error') {
         markTrackFailed('them', `Them recorder: ${event.message || 'failed'}`)
+      } else if (event?.type === 'stopped') {
+        const { callbacks, peakRms, silent, seconds } = event
+        state.systemAudio = { callbacks, peakRms, silent, seconds }
       }
     })
+
+    silenceTimer = setInterval(checkSilence, silenceCheckIntervalMs)
+    silenceTimer.unref?.()
 
     notify()
     return snapshot()
@@ -357,6 +501,7 @@ export function createCallRecorder({
     if (state.phase !== 'recording') {
       throw new Error('No call is being recorded.')
     }
+    clearInterval(silenceTimer)
     state.phase = 'finishing'
     state.stoppedAt = now()
     notify()
@@ -382,5 +527,5 @@ export function createCallRecorder({
     return { ...snapshot(), markdown, entries: kept }
   }
 
-  return { start, stop, snapshot }
+  return { start, stop, snapshot, keepAudio }
 }

@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import wave
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
@@ -414,7 +415,52 @@ def parse_language_candidates(language: str) -> list[str]:
     return [code for code in (part.strip().lower() for part in str(language or "").split(",")) if code]
 
 
-def pick_candidate_language(model, audio, candidates: list[str]) -> str:
+# Below this share of the allowed languages' total, a clip (a mumbled "ok") says
+# too little about its language, and the one spoken just before it is kept.
+CLEAR_LANGUAGE_SHARE = 0.9
+
+
+@contextmanager
+def first_encoding_reused(model):
+    """Runs the encoder once for a clip that is detected, then transcribed.
+
+    Encoding is most of the work on short clips, and faster-whisper does it
+    again after detect_language(). Only the first encoding is kept, and only
+    for the very same features. Used while holding TRANSCRIBE_LOCK.
+    """
+    encode = getattr(model, "encode", None)
+    if encode is None:
+        yield
+        return
+    kept = []
+
+    def encode_once(features):
+        if not kept:
+            output = encode(features)
+            kept.append((features, output))
+            return output
+        known, output = kept[0]
+        if output is not None and np.array_equal(known, features):
+            kept[0] = (known, None)
+            return output
+        return encode(features)
+
+    model.encode = encode_once
+    try:
+        yield
+    finally:
+        # Uncovers the class's own method again.
+        del model.encode
+
+
+def detection_features(model, audio):
+    # The first 30 s, without the extractor's extra last frame: exactly what
+    # transcribe() encodes first.
+    extractor = model.feature_extractor
+    return extractor(audio[: extractor.n_samples])[..., :-1]
+
+
+def pick_candidate_language(model, audio, candidates: list[str], hint: str = "") -> str:
     # Free detection weighs every Whisper language, so a short or accented
     # clip can come back as a language the speaker never uses. Score the audio
     # once and keep the likeliest of the allowed ones instead.
@@ -422,14 +468,23 @@ def pick_candidate_language(model, audio, candidates: list[str]) -> str:
     if detect_language is None:  # faster-whisper < 1.1
         return ""
     try:
-        _language, _probability, all_probabilities = detect_language(audio)
+        _language, _probability, all_probabilities = detect_language(features=detection_features(model, audio))
     except Exception:
         return ""
     probabilities = dict(all_probabilities or [])
-    return max(candidates, key=lambda code: probabilities.get(code, 0.0))
+    picked = max(candidates, key=lambda code: probabilities.get(code, 0.0))
+    total = sum(probabilities.get(code, 0.0) for code in candidates)
+    if hint in candidates and probabilities.get(picked, 0.0) < CLEAR_LANGUAGE_SHARE * total:
+        return hint
+    return picked
 
 
-def run_transcribe(model, audio, vad_filter: bool, initial_prompt: str = "", language: str = ""):
+def run_transcribe(model, audio, vad_filter: bool, initial_prompt: str = "", language: str = "", language_hint: str = ""):
+    with first_encoding_reused(model):
+        return detect_and_transcribe(model, audio, vad_filter, initial_prompt, language, language_hint)
+
+
+def detect_and_transcribe(model, audio, vad_filter: bool, initial_prompt: str, language: str, language_hint: str):
     transcribe_kwargs = {
         "beam_size": 1,
         "best_of": 1,
@@ -442,7 +497,8 @@ def run_transcribe(model, audio, vad_filter: bool, initial_prompt: str = "", lan
         transcribe_kwargs["initial_prompt"] = normalized_prompt
     # `language` is one code to force it, several ("en,fr") to detect among
     # them, or empty to detect freely from the first 30 s. English-only (.en)
-    # models ignore it and always transcribe English.
+    # models ignore it and always transcribe English. `language_hint` is the
+    # language spoken just before, kept when this clip's own is unclear.
     # `audio` is a file path or 16 kHz float samples.
     candidates = parse_language_candidates(language)
     if len(candidates) == 1:
@@ -450,7 +506,7 @@ def run_transcribe(model, audio, vad_filter: bool, initial_prompt: str = "", lan
     elif len(candidates) > 1 and getattr(getattr(model, "model", None), "is_multilingual", True):
         if isinstance(audio, str):
             audio = decode_audio(audio, sampling_rate=model.feature_extractor.sampling_rate)
-        picked = pick_candidate_language(model, audio, candidates)
+        picked = pick_candidate_language(model, audio, candidates, language_hint)
         if picked:
             transcribe_kwargs["language"] = picked
     segments, info = model.transcribe(
@@ -467,30 +523,30 @@ def run_transcribe(model, audio, vad_filter: bool, initial_prompt: str = "", lan
     return transcript, language
 
 
-def perform_transcribe(model, audio, initial_prompt: str = "", language: str = ""):
+def perform_transcribe(model, audio, initial_prompt: str = "", language: str = "", language_hint: str = ""):
     # Press-to-talk dictation is sensitive to clipped starts and ends. Running
     # faster-whisper with VAD enabled as the primary pass can return a non-empty
     # transcript while still trimming quiet edge words, so prefer the full-audio
     # pass here. The VAD cache is still cleared to keep Windows runtime behavior
     # stable even when the model internals touch the VAD module.
-    transcript, detected_language = run_transcribe(model, audio, False, initial_prompt, language)
+    transcript, detected_language = run_transcribe(model, audio, False, initial_prompt, language, language_hint)
     clear_vad_cache()
     gc.collect()
     return transcript, detected_language
 
 
-def transcribe_with_runtime(model_name: str, model_dir: str, requested_device: str, requested_compute_type: str, audio, initial_prompt: str = "", language: str = ""):
+def transcribe_with_runtime(model_name: str, model_dir: str, requested_device: str, requested_compute_type: str, audio, initial_prompt: str = "", language: str = "", language_hint: str = ""):
     model, runtime = load_model(model_name, model_dir, requested_device, requested_compute_type)
     fallback_allowed = allow_cpu_fallback(requested_device)
     try:
-        transcript, detected_language = perform_transcribe(model, audio, initial_prompt, language)
+        transcript, detected_language = perform_transcribe(model, audio, initial_prompt, language, language_hint)
         return runtime, transcript, detected_language
     except Exception as error:
         if fallback_allowed and runtime.get("device") != "cpu" and cuda_runtime_unavailable(error_text(error)):
             mark_cuda_runtime_unavailable(dictray_cuda.describe_load_failure(error_text(error)))
             discard_runtime(runtime)
             fallback_model, fallback_runtime = load_model(model_name, model_dir, "cpu", "int8")
-            transcript, detected_language = perform_transcribe(fallback_model, audio, initial_prompt, language)
+            transcript, detected_language = perform_transcribe(fallback_model, audio, initial_prompt, language, language_hint)
             return fallback_runtime, transcript, detected_language
         raise
 
@@ -665,6 +721,7 @@ def transcribe_audio(command: dict, audio_bytes: bytes, content_type: str, live_
             audio,
             str(command.get("initialPrompt") or "").strip(),
             str(command.get("language") or "").strip(),
+            str(command.get("languageHint") or "").strip().lower(),
         )
         transcribe_ms = round((time.perf_counter() - transcribe_started) * 1000)
 
@@ -709,6 +766,7 @@ class Handler(BaseHTTPRequestHandler):
             "computeType": self.headers.get("X-Stt-Compute-Type", "auto"),
             "initialPrompt": initial_prompt,
             "language": self.headers.get("X-Stt-Language", ""),
+            "languageHint": self.headers.get("X-Stt-Language-Hint", ""),
         }
 
     def do_GET(self) -> None:  # pragma: no cover - simple stdlib entrypoint

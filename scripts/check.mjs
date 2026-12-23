@@ -81,6 +81,7 @@ async function main() {
   if (python) {
     await run(python, [path.join(rootDir, 'scripts', 'check_dictray_cuda.py')])
     await run(python, [path.join(rootDir, 'scripts', 'check_live_transcript.py')])
+    await run(python, [path.join(rootDir, 'scripts', 'check_language_detection.py')])
   } else {
     log('No Python found, skipping the Python checks.')
   }

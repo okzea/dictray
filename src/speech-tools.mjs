@@ -682,6 +682,7 @@ class LocalSttDaemonClient {
       'x-stt-device': String(payload?.device || '').trim() || 'auto',
       'x-stt-compute-type': String(payload?.computeType || '').trim() || 'auto',
       'x-stt-language': String(payload?.language || '').trim(),
+      'x-stt-language-hint': String(payload?.languageHint || '').trim(),
       'x-stt-initial-prompt-b64': encodeHeaderBase64(payload?.initialPrompt)
     }
   }
@@ -1374,6 +1375,8 @@ export class SpeechTools {
       computeType: String(stt.computeType || '').trim() || 'auto',
       // A paired device using this one's model sends its own language and prompt.
       language: String((options?.language ?? stt.language) || '').trim(),
+      // The language spoken just before, kept when this clip's own is unclear.
+      languageHint: String(options?.languageHint || '').trim(),
       initialPrompt: String((options?.initialPrompt ?? stt.initialPrompt) || '').trim()
     }
   }
