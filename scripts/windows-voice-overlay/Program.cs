@@ -842,25 +842,21 @@ internal sealed class OverlayForm : Form
             return;
         }
 
-        // The live level sits WaveTip px from the right edge, rounding off to the
-        // hairline; committed samples slide left from it, one pitch per sample.
+        // The live level runs flat from WaveTip px before the right edge to the
+        // edge itself, where the box cuts it: no rounding off on the right.
+        // Committed samples slide left from it, one pitch per sample.
         var liveX = rect.Right - WaveTip;
         var progress = WaveProgress();
         var maxHalf = (rect.Height / 2f) - 2f;
         const int n = WaveSamples + 4;
         for (var i = 0; i < n; i++)
         {
-            // Points run left to right; i = 0 and i = n - 1 are the pinned ends.
+            // Points run left to right; only i = 0 is pinned to the hairline.
             var age = n - 4 - i;
-            var value = i == 0 || i == n - 1 ? 0f : i >= n - 3 ? _waveLive : WaveAt(age);
+            var value = i == 0 ? 0f : i >= n - 3 ? _waveLive : WaveAt(age);
             if (value <= WaveSilence)
             {
                 value = 0f;
-            }
-            if (i == n - 2)
-            {
-                // A shoulder on the way down makes the end round, not a point.
-                value *= 0.76f;
             }
             var x = i == n - 1 ? rect.Right : i == n - 2 ? liveX + (WaveTip * 0.65f) : i == n - 3 ? liveX : liveX - ((age + progress) * WavePitch);
             var half = value * maxHalf * EdgeTaper(x, rect);

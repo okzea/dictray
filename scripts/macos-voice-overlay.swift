@@ -137,8 +137,9 @@ final class OverlayView: NSView {
       return
     }
 
-    // The live level sits waveTip pt from the right edge, rounding off to the
-    // hairline; committed samples slide left from it, one pitch per sample.
+    // The live level runs flat from waveTip pt before the right edge to the
+    // edge itself, where the box cuts it: no rounding off on the right.
+    // Committed samples slide left from it, one pitch per sample.
     let liveX = rect.maxX - OverlayView.waveTip
     let progress = waveProgress
     let maxHalf = rect.height / 2 - 2
@@ -146,16 +147,15 @@ final class OverlayView: NSView {
     var top = [NSPoint]()
     top.reserveCapacity(n)
     for i in 0..<n {
-      // Points run left to right; i = 0 and i = n - 1 are the pinned ends.
+      // Points run left to right; only i = 0 is pinned to the hairline.
       let age = n - 4 - i
       var value: CGFloat
       let x: CGFloat
       if i == n - 1 {
-        value = 0
+        value = waveLive
         x = rect.maxX
       } else if i == n - 2 {
-        // A shoulder on the way down makes the end round, not a point.
-        value = waveLive <= OverlayView.waveSilence ? 0 : waveLive * 0.76
+        value = waveLive
         x = liveX + OverlayView.waveTip * 0.65
       } else if i == n - 3 {
         value = waveLive
