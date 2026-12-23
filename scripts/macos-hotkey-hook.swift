@@ -760,6 +760,8 @@ if !accessibilityTrusted() {
 var mainIsDown = false
 var promptIsDown = false
 var escapeIsDown = false
+// The key that set off a shortcut, kept from the apps until it is released.
+var firedKeyCode: Int64?
 
 let callback: CGEventTapCallBack = { _, type, event, _ in
   let isKeyDown = type == .keyDown
@@ -780,7 +782,19 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
     }
   }
 
+  // Only a new press sets off a shortcut. Releasing Shift first from a held
+  // Ctrl+Shift+Space leaves Ctrl+Space with Space repeating, which is not a
+  // press of the Ctrl+Space shortcut.
+  if isKeyDown && event.getIntegerValueField(.keyboardEventAutorepeat) != 0 {
+    return firedKeyCode == keyCode ? nil : Unmanaged.passUnretained(event)
+  }
+  let releasesFiredKey = isKeyUp && firedKeyCode == keyCode
+  if (isKeyDown || isKeyUp) && firedKeyCode == keyCode {
+    firedKeyCode = nil
+  }
+
   if isKeyDown && eventMatches(event, definition: mainHotkey) {
+    firedKeyCode = keyCode
     if !mainIsDown {
       mainIsDown = true
       emit("down")
@@ -794,6 +808,7 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
   }
 
   if let prompt = promptHotkey, isKeyDown && eventMatches(event, definition: prompt) {
+    firedKeyCode = keyCode
     if !promptIsDown {
       promptIsDown = true
       emit("prompt-down")
@@ -803,6 +818,9 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
   if let prompt = promptHotkey, isKeyUp && promptIsDown && keyCode == prompt.keyCode {
     promptIsDown = false
     emit("prompt-up")
+    return nil
+  }
+  if releasesFiredKey {
     return nil
   }
 

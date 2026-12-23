@@ -160,7 +160,11 @@ internal static class KeyboardHookBridge
     private static bool _escapeIsDown;
     private static string _cancelStatePath = "";
     private static volatile bool _cancelAllowed;
-    private static readonly HashSet<int> _swallowNextKeyUp = [];
+    // Longer than the slowest key repeat Windows offers (1 s before the first one).
+    private const long RepeatMaxGapMs = 1200;
+    private static readonly Dictionary<int, long> _lastKeyDownAt = [];
+    // Keys that set off a shortcut, kept from the apps until they are released.
+    private static readonly HashSet<int> _swallowUntilKeyUp = [];
     private static Thread? _cancelStateThread;
 
     public static int Run(IReadOnlyList<HotkeyRegistration> registrations, string cancelStatePath = "")
@@ -295,8 +299,9 @@ internal static class KeyboardHookBridge
 
     /// <summary>
     /// Ends every active combo as if the key had been released: the tray still needs
-    /// its up event, and the physical release has to stay swallowed so it does not
-    /// leak into the focused app (an Alt+Space release would reopen the system menu).
+    /// its up event. The key itself stays swallowed until its physical release, so it
+    /// does not leak into the focused app (an Alt+Space release would reopen the
+    /// system menu).
     /// </summary>
     private static void DeactivateAllCombos()
     {
@@ -308,11 +313,29 @@ internal static class KeyboardHookBridge
             }
 
             _active[index] = false;
-            _swallowNextKeyUp.Add(_registrations[index].Definition.Key);
             Console.Out.WriteLine(_registrations[index].UpEvent);
         }
 
         Console.Out.Flush();
+    }
+
+    /// <summary>
+    /// Whether this is a new press of the key and not a held key repeating. The time
+    /// limit keeps a release we never saw (locked screen, elevation prompt) from
+    /// making the next press look like a repeat.
+    /// </summary>
+    private static bool TrackPress(int vkCode, bool isKeyDown)
+    {
+        if (!isKeyDown)
+        {
+            _lastKeyDownAt.Remove(vkCode);
+            return false;
+        }
+
+        var now = Environment.TickCount64;
+        var isNew = !_lastKeyDownAt.TryGetValue(vkCode, out var last) || now - last > RepeatMaxGapMs;
+        _lastKeyDownAt[vkCode] = now;
+        return isNew;
     }
 
     private static bool AnyComboActive()
@@ -446,13 +469,12 @@ internal static class KeyboardHookBridge
                     }
                 }
 
-                var swallow = false;
+                var isNewPress = TrackPress(vkCode, isKeyDown);
+                var wasSwallowed = isKeyUp || isNewPress
+                    ? _swallowUntilKeyUp.Remove(vkCode)
+                    : _swallowUntilKeyUp.Contains(vkCode);
+                var swallow = wasSwallowed && !isNewPress;
                 var breakChord = false;
-
-                if (isKeyUp && _swallowNextKeyUp.Remove(vkCode))
-                {
-                    return (IntPtr)1;
-                }
 
                 for (var index = 0; index < _registrations.Count; index++)
                 {
@@ -464,9 +486,14 @@ internal static class KeyboardHookBridge
 
                     var wasActive = _active[index];
                     var nextActive = ComboActiveForEvent(registration.Definition, vkCode, isKeyDown);
-                    if (nextActive && !wasActive)
+                    // Only a new press of the combo's own key sets it off. Releasing Shift
+                    // first from a held Ctrl+Shift+Space leaves Ctrl+Space with Space
+                    // repeating, which is not a press of the Ctrl+Space shortcut.
+                    var activates = nextActive && !wasActive && isNewPress && vkCode == registration.Definition.Key;
+                    if (activates)
                     {
                         _active[index] = true;
+                        _swallowUntilKeyUp.Add(vkCode);
                         Console.Out.WriteLine(registration.DownEvent);
                         Console.Out.Flush();
                     }
@@ -477,22 +504,19 @@ internal static class KeyboardHookBridge
                         Console.Out.Flush();
                     }
 
-                    // Swallow both the active combo events and the final release event that ends the combo.
+                    // Swallow the activating press; repeats and the release follow from it above.
                     // This prevents hotkeys like Alt+Space from leaking a trailing system-menu keyup into
                     // the target app when dictation later restores focus and pastes text.
                     //
                     // Only the combo's own key is swallowed. Swallowing a modifier release instead left
                     // that modifier latched in the target app: releasing Ctrl before Space ends the combo
                     // on the Ctrl keyup, and eating that keyup means the app never sees Ctrl come back up.
-                    if ((nextActive || wasActive) && vkCode == registration.Definition.Key)
+                    if (activates)
                     {
                         swallow = true;
-                        if (nextActive && !wasActive)
-                        {
-                            // Only on the activating press: auto-repeat would otherwise
-                            // inject dozens of synthetic events per second while held.
-                            breakChord = true;
-                        }
+                        // Only on the activating press: auto-repeat would otherwise
+                        // inject dozens of synthetic events per second while held.
+                        breakChord = true;
                     }
                 }
 
