@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import gc
+import io
 import json
 import math
 import os
@@ -172,19 +173,24 @@ def amplitude_dbfs(amplitude: float) -> float:
     return 20.0 * math.log10(min(amplitude, 1.0))
 
 
-def decode_audio_to_wav(raw_path: Path, wav_path: Path) -> None:
+def decode_samples(audio_bytes: bytes, content_type: str):
+    """16-bit mono 16 kHz samples, decoded in memory; ffmpeg only as a fallback."""
     try:
-        audio = decode_audio(str(raw_path), sampling_rate=16000)
-        pcm = np.clip(np.rint(np.asarray(audio, dtype=np.float64) * 32767.0), -32768, 32767).astype("<i2")
-        with wave.open(str(wav_path), "wb") as handle:
-            handle.setnchannels(1)
-            handle.setsampwidth(2)
-            handle.setframerate(16000)
-            handle.writeframes(pcm.tobytes())
-        return
+        audio = decode_audio(io.BytesIO(audio_bytes), sampling_rate=16000)
+        return np.clip(np.rint(np.asarray(audio, dtype=np.float64) * 32767.0), -32768, 32767).astype(np.int16)
     except Exception:
         pass
 
+    with tempfile.TemporaryDirectory(prefix="dictray-stt-") as temp_dir:
+        raw_path = Path(temp_dir) / f"input{input_extension(content_type)}"
+        wav_path = Path(temp_dir) / "decoded.wav"
+        raw_path.write_bytes(audio_bytes)
+        convert_with_ffmpeg(raw_path, wav_path)
+        with wave.open(str(wav_path), "rb") as handle:
+            return np.frombuffer(handle.readframes(handle.getnframes()), dtype="<i2")
+
+
+def convert_with_ffmpeg(raw_path: Path, wav_path: Path) -> None:
     subprocess.run(
         [
             FFMPEG_BIN,
@@ -206,15 +212,11 @@ def decode_audio_to_wav(raw_path: Path, wav_path: Path) -> None:
     )
 
 
-def analyze_and_gain_wav(wav_path: Path) -> dict[str, float | int]:
-    with wave.open(str(wav_path), "rb") as handle:
-        params = handle.getparams()
-        frames = handle.readframes(handle.getnframes())
-
-    samples = np.frombuffer(frames, dtype="<i2")
+def analyze_and_gain(samples):
+    """Returns the samples, boosted when too quiet, and their level stats."""
     sample_count = len(samples)
     if sample_count <= 0:
-        return {
+        return samples, {
             "sampleCount": 0,
             "inputPeakDb": -120.0,
             "inputRmsDb": -120.0,
@@ -242,12 +244,9 @@ def analyze_and_gain_wav(wav_path: Path) -> dict[str, float | int]:
 
     if gain_db > 0.1:
         gain = 10.0 ** (gain_db / 20.0)
-        boosted_samples = np.clip(np.rint(wide * gain), -32768, 32767).astype("<i2")
-        with wave.open(str(wav_path), "wb") as handle:
-            handle.setparams(params)
-            handle.writeframes(boosted_samples.tobytes())
+        samples = np.clip(np.rint(wide * gain), -32768, 32767).astype(np.int16)
 
-    return {
+    return samples, {
         "sampleCount": sample_count,
         "inputPeakDb": round(peak_db, 2),
         "inputRmsDb": round(rms_db, 2),
@@ -255,9 +254,10 @@ def analyze_and_gain_wav(wav_path: Path) -> dict[str, float | int]:
     }
 
 
-def normalize_audio(raw_path: Path, wav_path: Path) -> dict[str, float | int]:
-    decode_audio_to_wav(raw_path, wav_path)
-    return analyze_and_gain_wav(wav_path)
+def normalize_audio(audio_bytes: bytes, content_type: str):
+    """Float samples ready for the model, and the level stats of the input."""
+    samples, audio_stats = analyze_and_gain(decode_samples(audio_bytes, content_type))
+    return samples.astype(np.float32) / 32768.0, audio_stats
 
 
 def cache_key(model_name: str, model_dir: str, device: str, compute_type: str):
@@ -426,7 +426,7 @@ def pick_candidate_language(model, audio, candidates: list[str]) -> str:
     return max(candidates, key=lambda code: probabilities.get(code, 0.0))
 
 
-def run_transcribe(model, input_path: str, vad_filter: bool, initial_prompt: str = "", language: str = ""):
+def run_transcribe(model, audio, vad_filter: bool, initial_prompt: str = "", language: str = ""):
     transcribe_kwargs = {
         "beam_size": 1,
         "best_of": 1,
@@ -440,14 +440,13 @@ def run_transcribe(model, input_path: str, vad_filter: bool, initial_prompt: str
     # `language` is one code to force it, several ("en,fr") to detect among
     # them, or empty to detect freely from the first 30 s. English-only (.en)
     # models ignore it and always transcribe English.
-    audio = input_path
+    # `audio` is a file path or 16 kHz float samples.
     candidates = parse_language_candidates(language)
     if len(candidates) == 1:
         transcribe_kwargs["language"] = candidates[0]
     elif len(candidates) > 1 and getattr(getattr(model, "model", None), "is_multilingual", True):
-        from faster_whisper.audio import decode_audio
-
-        audio = decode_audio(input_path, sampling_rate=model.feature_extractor.sampling_rate)
+        if isinstance(audio, str):
+            audio = decode_audio(audio, sampling_rate=model.feature_extractor.sampling_rate)
         picked = pick_candidate_language(model, audio, candidates)
         if picked:
             transcribe_kwargs["language"] = picked
@@ -465,30 +464,30 @@ def run_transcribe(model, input_path: str, vad_filter: bool, initial_prompt: str
     return transcript, language
 
 
-def perform_transcribe(model, input_path: str, initial_prompt: str = "", language: str = ""):
+def perform_transcribe(model, audio, initial_prompt: str = "", language: str = ""):
     # Press-to-talk dictation is sensitive to clipped starts and ends. Running
     # faster-whisper with VAD enabled as the primary pass can return a non-empty
     # transcript while still trimming quiet edge words, so prefer the full-audio
     # pass here. The VAD cache is still cleared to keep Windows runtime behavior
     # stable even when the model internals touch the VAD module.
-    transcript, detected_language = run_transcribe(model, input_path, False, initial_prompt, language)
+    transcript, detected_language = run_transcribe(model, audio, False, initial_prompt, language)
     clear_vad_cache()
     gc.collect()
     return transcript, detected_language
 
 
-def transcribe_with_runtime(model_name: str, model_dir: str, requested_device: str, requested_compute_type: str, input_path: str, initial_prompt: str = "", language: str = ""):
+def transcribe_with_runtime(model_name: str, model_dir: str, requested_device: str, requested_compute_type: str, audio, initial_prompt: str = "", language: str = ""):
     model, runtime = load_model(model_name, model_dir, requested_device, requested_compute_type)
     fallback_allowed = allow_cpu_fallback(requested_device)
     try:
-        transcript, detected_language = perform_transcribe(model, input_path, initial_prompt, language)
+        transcript, detected_language = perform_transcribe(model, audio, initial_prompt, language)
         return runtime, transcript, detected_language
     except Exception as error:
         if fallback_allowed and runtime.get("device") != "cpu" and cuda_runtime_unavailable(error_text(error)):
             mark_cuda_runtime_unavailable(dictray_cuda.describe_load_failure(error_text(error)))
             discard_runtime(runtime)
             fallback_model, fallback_runtime = load_model(model_name, model_dir, "cpu", "int8")
-            transcript, detected_language = perform_transcribe(fallback_model, input_path, initial_prompt, language)
+            transcript, detected_language = perform_transcribe(fallback_model, audio, initial_prompt, language)
             return fallback_runtime, transcript, detected_language
         raise
 
@@ -563,28 +562,22 @@ def transcribe_audio(command: dict, audio_bytes: bytes, content_type: str) -> di
         raise ValueError("Audio body is empty.")
 
     started = time.perf_counter()
-    with tempfile.TemporaryDirectory(prefix="dictray-stt-") as temp_dir:
-        temp_path = Path(temp_dir)
-        raw_path = temp_path / f"input{input_extension(content_type)}"
-        wav_path = temp_path / "normalized.wav"
-        raw_path.write_bytes(audio_bytes)
+    normalize_started = time.perf_counter()
+    audio, audio_stats = normalize_audio(audio_bytes, content_type)
+    normalize_ms = round((time.perf_counter() - normalize_started) * 1000)
 
-        normalize_started = time.perf_counter()
-        audio_stats = normalize_audio(raw_path, wav_path)
-        normalize_ms = round((time.perf_counter() - normalize_started) * 1000)
-
-        with TRANSCRIBE_LOCK:
-            transcribe_started = time.perf_counter()
-            runtime, transcript, language = transcribe_with_runtime(
-                str(command.get("model") or "base.en").strip() or "base.en",
-                str(command.get("modelDir") or "").strip(),
-                str(command.get("device") or "auto").strip() or "auto",
-                str(command.get("computeType") or "auto").strip() or "auto",
-                str(wav_path),
-                str(command.get("initialPrompt") or "").strip(),
-                str(command.get("language") or "").strip(),
-            )
-            transcribe_ms = round((time.perf_counter() - transcribe_started) * 1000)
+    with TRANSCRIBE_LOCK:
+        transcribe_started = time.perf_counter()
+        runtime, transcript, language = transcribe_with_runtime(
+            str(command.get("model") or "base.en").strip() or "base.en",
+            str(command.get("modelDir") or "").strip(),
+            str(command.get("device") or "auto").strip() or "auto",
+            str(command.get("computeType") or "auto").strip() or "auto",
+            audio,
+            str(command.get("initialPrompt") or "").strip(),
+            str(command.get("language") or "").strip(),
+        )
+        transcribe_ms = round((time.perf_counter() - transcribe_started) * 1000)
 
     set_active_runtime(runtime)
     return {

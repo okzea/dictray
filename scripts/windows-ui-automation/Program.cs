@@ -80,7 +80,7 @@ internal static class Program
 
     private static int HandleListWindows(ListWindowsRequest request)
     {
-        var windows = WindowCatalog.ListWindows(request.Selector, request.Limit);
+        var windows = WindowCatalog.ListWindows(request.Selector, request.Limit, request.FocusedOnly ?? false);
         return WriteJson(new
         {
             ok = true,
@@ -316,7 +316,7 @@ internal static class Program
 
     private static object BuildListWindowsResponse(ListWindowsRequest request)
     {
-        var windows = WindowCatalog.ListWindows(request.Selector, request.Limit);
+        var windows = WindowCatalog.ListWindows(request.Selector, request.Limit, request.FocusedOnly ?? false);
         return new
         {
             ok = true,
@@ -429,6 +429,8 @@ internal sealed class ListWindowsRequest
 {
     public UiSelector? Selector { get; init; }
     public int? Limit { get; init; }
+    /// <summary>Return only the foreground window; every window when there is none.</summary>
+    public bool? FocusedOnly { get; init; }
 }
 
 internal sealed class SnapshotRequest
@@ -469,8 +471,19 @@ internal static class WindowCatalog
     private const int SwShow = 5;
     private const int SwRestore = 9;
 
-    public static List<object> ListWindows(UiSelector? selector, int? limit)
+    public static List<object> ListWindows(UiSelector? selector, int? limit, bool focusedOnly = false)
     {
+        if (focusedOnly)
+        {
+            // No foreground window (mid-switch) falls through to the full list, so
+            // the caller never mistakes it for a match.
+            var foreground = BuildWindowMatch(GetForegroundWindow());
+            if (foreground is not null && SelectorMatcher.MatchesWindow(foreground, selector))
+            {
+                return [SnapshotBuilder.BuildWindow(foreground)];
+            }
+        }
+
         var max = ClampLimit(limit, 24);
         var windows = EnumerateVisibleWindows()
             .Where((window) => SelectorMatcher.MatchesWindow(window, selector))
@@ -488,6 +501,16 @@ internal static class WindowCatalog
             return current == IntPtr.Zero ? null : BuildWindowMatch(current);
         }
 
+        // A handle names one window: check it directly instead of walking them all.
+        if ((selector?.Index ?? 0) == 0 && TryParseHandle(selector?.Hwnd, out var handle) && IsWindowVisible(handle))
+        {
+            var direct = BuildWindowMatch(handle);
+            if (direct is not null && !string.IsNullOrWhiteSpace(direct.Title) && SelectorMatcher.MatchesWindow(direct, selector))
+            {
+                return direct;
+            }
+        }
+
         var matches = EnumerateVisibleWindows()
             .Where((window) => SelectorMatcher.MatchesWindow(window, selector))
             .ToList();
@@ -500,16 +523,32 @@ internal static class WindowCatalog
         return matches[Math.Min(index, matches.Count - 1)];
     }
 
-    public static void BringToFront(WindowMatch window)
+    /// <summary>Returns false when the window was already in front.</summary>
+    public static bool BringToFront(WindowMatch window)
     {
         if (window.Handle == GetForegroundWindow())
         {
-            return;
+            return false;
         }
 
         var command = IsIconic(window.Handle) ? SwRestore : SwShow;
         ShowWindow(window.Handle, command);
         SetForegroundWindow(window.Handle);
+        return true;
+    }
+
+    private static bool TryParseHandle(string? text, out IntPtr handle)
+    {
+        handle = IntPtr.Zero;
+        var value = (text ?? "").Trim();
+        if (!value.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+            || !long.TryParse(value[2..], System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out var raw)
+            || raw == 0)
+        {
+            return false;
+        }
+        handle = new IntPtr(raw);
+        return true;
     }
 
     private static IEnumerable<WindowMatch> EnumerateVisibleWindows()
@@ -680,6 +719,9 @@ internal static class UiAutomationActions
     private const int FocusSettleDelayMs = 20;
     private const int ClipboardSettleDelayMs = 10;
     private const int PasteSettleDelayMs = 40;
+    // Keys sent after a paste (Enter) must not reach the target before the paste has.
+    private const int KeysAfterPasteDelayMs = 80;
+    private static long lastPasteAt = -KeysAfterPasteDelayMs;
     private const int ClipboardRetryAttempts = 8;
     private const int ClipboardRetryDelayMs = 20;
     private const int DeferredClipboardRestoreDelayMs = 750;
@@ -826,8 +868,10 @@ internal static class UiAutomationActions
         }
 
         var focusTimer = Stopwatch.StartNew();
-        WindowCatalog.BringToFront(window);
-        System.Threading.Thread.Sleep(FocusSettleDelayMs);
+        if (WindowCatalog.BringToFront(window))
+        {
+            System.Threading.Thread.Sleep(FocusSettleDelayMs);
+        }
         var focusMs = focusTimer.ElapsedMilliseconds;
 
         System.Windows.Forms.IDataObject? previousClipboard = null;
@@ -880,7 +924,13 @@ internal static class UiAutomationActions
             clipboardSetMs = clipboardSetTimer.ElapsedMilliseconds;
             var pasteTimer = Stopwatch.StartNew();
             SendPasteShortcut();
-            System.Threading.Thread.Sleep(PasteSettleDelayMs);
+            lastPasteAt = Environment.TickCount64;
+            // A deferred restore already leaves the target time to read the
+            // clipboard, so the text is in and there is nothing to wait for.
+            if (!DeferClipboardRestore)
+            {
+                System.Threading.Thread.Sleep(PasteSettleDelayMs);
+            }
             pasteShortcutMs = pasteTimer.ElapsedMilliseconds;
         }
         finally
@@ -1175,7 +1225,8 @@ internal static class UiAutomationActions
         {
             SetFocus(window, target);
         }
-        System.Threading.Thread.Sleep(FocusSettleDelayMs);
+        var sincePaste = Environment.TickCount64 - lastPasteAt;
+        System.Threading.Thread.Sleep((int)Math.Max(FocusSettleDelayMs, KeysAfterPasteDelayMs - sincePaste));
 
         // SendKeys.SendWait drives a journal playback hook that only completes
         // when the calling thread pumps messages. This helper is a console STA
