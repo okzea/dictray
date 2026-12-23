@@ -80,8 +80,9 @@ async function main() {
   const python = ['python3', 'python'].find((name) => spawnSync(name, ['--version'], { stdio: 'ignore' }).status === 0)
   if (python) {
     await run(python, [path.join(rootDir, 'scripts', 'check_dictray_cuda.py')])
+    await run(python, [path.join(rootDir, 'scripts', 'check_live_transcript.py')])
   } else {
-    log('No Python found, skipping the dictray_cuda checks.')
+    log('No Python found, skipping the Python checks.')
   }
 
   if (process.platform === 'darwin' && hasCommand('swiftc')) {

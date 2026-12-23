@@ -15,6 +15,8 @@ export const CAPTURE_COMMAND_SHUTDOWN = 'shutdown'
 export const CAPTURE_EVENT_READY = 'ready'
 export const CAPTURE_EVENT_RECORDING_STATE = 'recording-state'
 export const CAPTURE_EVENT_INPUT_LEVEL = 'input-level'
+// Raw 16 kHz mono 16-bit audio as it is recorded: { offset, audioBase64 }, offset in bytes.
+export const CAPTURE_EVENT_AUDIO_CHUNK = 'audio-chunk'
 export const CAPTURE_EVENT_INPUT_DEVICES = 'input-devices'
 export const CAPTURE_EVENT_ERROR = 'error'
 
@@ -37,6 +39,7 @@ const VALID_CAPTURE_EVENTS = new Set([
   CAPTURE_EVENT_READY,
   CAPTURE_EVENT_RECORDING_STATE,
   CAPTURE_EVENT_INPUT_LEVEL,
+  CAPTURE_EVENT_AUDIO_CHUNK,
   CAPTURE_EVENT_INPUT_DEVICES,
   CAPTURE_EVENT_ERROR
 ])

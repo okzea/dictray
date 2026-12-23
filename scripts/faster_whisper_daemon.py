@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 
 
 import dictray_cuda
+import live_transcript
 
 CUDA_LIBRARY_DIRS = dictray_cuda.register_library_dirs()
 
@@ -51,6 +52,8 @@ ACTIVE_RUNTIME = None
 CUDA_UNAVAILABLE_REASON = ""
 STATE_LOCK = threading.Lock()
 TRANSCRIBE_LOCK = threading.Lock()
+# The recording being transcribed while it is made; a new one replaces it.
+LIVE_SESSION = None
 FFMPEG_BIN = os.getenv("STT_FFMPEG_BIN", "ffmpeg")
 AUTO_GAIN_TARGET_PEAK_DB = float(os.getenv("STT_AUTO_GAIN_TARGET_PEAK_DB", "-3"))
 AUTO_GAIN_TARGET_RMS_DB = float(os.getenv("STT_AUTO_GAIN_TARGET_RMS_DB", "-24"))
@@ -557,11 +560,97 @@ def warm_runtime(command: dict) -> dict:
                 pass
 
 
-def transcribe_audio(command: dict, audio_bytes: bytes, content_type: str) -> dict:
+def live_signature(command: dict) -> tuple:
+    return tuple(
+        str(command.get(key) or "").strip()
+        for key in ("model", "modelDir", "device", "computeType", "initialPrompt", "language")
+    )
+
+
+def start_live_session(session_id: str, command: dict):
+    def transcribe(pcm: bytes, language: str):
+        samples, _stats = analyze_and_gain(np.frombuffer(pcm, dtype="<i2"))
+        runtime, text, detected = transcribe_with_runtime(
+            str(command.get("model") or "base.en").strip() or "base.en",
+            str(command.get("modelDir") or "").strip(),
+            str(command.get("device") or "auto").strip() or "auto",
+            str(command.get("computeType") or "auto").strip() or "auto",
+            samples.astype(np.float32) / 32768.0,
+            str(command.get("initialPrompt") or "").strip(),
+            language or str(command.get("language") or "").strip(),
+        )
+        set_active_runtime(runtime)
+        return text, detected
+
+    return live_transcript.LiveSession(
+        session_id, live_signature(command), live_transcript.SpeechDetector(), transcribe, TRANSCRIBE_LOCK
+    )
+
+
+def feed_live_session(session_id: str, offset: int, command: dict, pcm: bytes) -> None:
+    global LIVE_SESSION
+    if not session_id:
+        raise ValueError("A live recording needs an id.")
+    session = LIVE_SESSION
+    if offset == 0:
+        if session:
+            session.close()
+        LIVE_SESSION = session = start_live_session(session_id, command)
+    if session is None or session.id != session_id:
+        raise ValueError("Unknown live recording.")
+    session.feed(offset, pcm)
+
+
+def close_live_session(session_id: str) -> None:
+    global LIVE_SESSION
+    session = LIVE_SESSION
+    if session and session.id == session_id:
+        session.close()
+        LIVE_SESSION = None
+
+
+def recorder_pcm(audio_bytes: bytes):
+    """The samples of a 16-bit mono 16 kHz WAV exactly as recorded, or None."""
+    try:
+        with wave.open(io.BytesIO(audio_bytes), "rb") as handle:
+            if (handle.getnchannels(), handle.getsampwidth(), handle.getframerate()) != (1, 2, 16000):
+                return None
+            return handle.readframes(handle.getnframes())
+    except Exception:
+        return None
+
+
+def finish_live_session(session_id: str, command: dict, audio_bytes: bytes):
+    """The result for a recording followed live, or None to transcribe it whole."""
+    session = LIVE_SESSION
+    if not session_id or session is None or session.id != session_id:
+        return None
+    try:
+        pcm = recorder_pcm(audio_bytes) if session.signature == live_signature(command) else None
+        return session.finish(pcm) if pcm else None
+    except Exception:
+        return None
+    finally:
+        close_live_session(session_id)
+
+
+def transcribe_audio(command: dict, audio_bytes: bytes, content_type: str, live_id: str = "") -> dict:
     if not audio_bytes:
         raise ValueError("Audio body is empty.")
 
     started = time.perf_counter()
+    live = finish_live_session(live_id, command, audio_bytes)
+    if live and live["transcript"]:
+        elapsed_ms = round((time.perf_counter() - started) * 1000)
+        return {
+            "ok": True,
+            **(runtime_snapshot() or {}),
+            "transcript": live["transcript"],
+            "language": live["language"],
+            "timingsMs": {"normalize": 0, "transcribe": elapsed_ms, "total": elapsed_ms},
+            "live": {"chunks": live["chunks"], "seconds": live["seconds"]},
+        }
+
     normalize_started = time.perf_counter()
     audio, audio_stats = normalize_audio(audio_bytes, content_type)
     normalize_ms = round((time.perf_counter() - normalize_started) * 1000)
@@ -608,6 +697,20 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def stt_command(self) -> dict:
+        initial_prompt = (
+            decode_header_base64(self.headers.get("X-Stt-Initial-Prompt-B64", ""))
+            or self.headers.get("X-Stt-Initial-Prompt", "")
+        )
+        return {
+            "model": self.headers.get("X-Stt-Model", "base.en"),
+            "modelDir": self.headers.get("X-Stt-Model-Dir", ""),
+            "device": self.headers.get("X-Stt-Device", "auto"),
+            "computeType": self.headers.get("X-Stt-Compute-Type", "auto"),
+            "initialPrompt": initial_prompt,
+            "language": self.headers.get("X-Stt-Language", ""),
+        }
+
     def do_GET(self) -> None:  # pragma: no cover - simple stdlib entrypoint
         parsed = urlparse(self.path)
         if parsed.path == "/health":
@@ -641,20 +744,28 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             if parsed.path == "/transcribe":
-                initial_prompt = (
-                    decode_header_base64(self.headers.get("X-Stt-Initial-Prompt-B64", ""))
-                    or self.headers.get("X-Stt-Initial-Prompt", "")
+                result = transcribe_audio(
+                    self.stt_command(),
+                    raw_body,
+                    self.headers.get("Content-Type", "application/octet-stream"),
+                    self.headers.get("X-Stt-Live-Id", "").strip(),
                 )
-                payload = {
-                    "model": self.headers.get("X-Stt-Model", "base.en"),
-                    "modelDir": self.headers.get("X-Stt-Model-Dir", ""),
-                    "device": self.headers.get("X-Stt-Device", "auto"),
-                    "computeType": self.headers.get("X-Stt-Compute-Type", "auto"),
-                    "initialPrompt": initial_prompt,
-                    "language": self.headers.get("X-Stt-Language", ""),
-                }
-                result = transcribe_audio(payload, raw_body, self.headers.get("Content-Type", "application/octet-stream"))
                 self.send_json(200, result)
+                return
+
+            if parsed.path == "/live":
+                feed_live_session(
+                    self.headers.get("X-Stt-Live-Id", "").strip(),
+                    int(self.headers.get("X-Stt-Live-Offset", "-1")),
+                    self.stt_command(),
+                    raw_body,
+                )
+                self.send_json(200, {"ok": True})
+                return
+
+            if parsed.path == "/live/cancel":
+                close_live_session(self.headers.get("X-Stt-Live-Id", "").strip())
+                self.send_json(200, {"ok": True})
                 return
 
             if parsed.path == "/shutdown":

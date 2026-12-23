@@ -101,3 +101,23 @@ export function createPcmLevelMeter(onLevel, { windowSamples = 800 } = {}) {
     }
   }
 }
+
+/** Hands on the recorder's PCM in pieces of at least `minBytes`, whole samples only. */
+export function createAudioChunker(onChunk, { minBytes = 16000 } = {}) {
+  let parts = []
+  let size = 0
+  let offset = 0
+  return (chunk) => {
+    parts.push(chunk)
+    size += chunk.length
+    if (size < minBytes) {
+      return
+    }
+    const all = Buffer.concat(parts, size)
+    const whole = all.length - (all.length % 2)
+    onChunk(offset, all.subarray(0, whole))
+    offset += whole
+    parts = whole < all.length ? [all.subarray(whole)] : []
+    size = all.length - whole
+  }
+}

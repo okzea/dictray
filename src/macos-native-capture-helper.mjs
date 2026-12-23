@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import readline from 'node:readline'
-import { buildWavFile, createPcmLevelMeter, waitForFirstAudio } from './macos-capture-audio.mjs'
+import { buildWavFile, createAudioChunker, createPcmLevelMeter, waitForFirstAudio } from './macos-capture-audio.mjs'
 import {
   CAPTURE_COMMAND_CANCEL_RECORDING,
   CAPTURE_COMMAND_CONFIGURE,
@@ -8,6 +8,7 @@ import {
   CAPTURE_COMMAND_START_RECORDING,
   CAPTURE_COMMAND_STOP_RECORDING,
   CAPTURE_COMMAND_TOGGLE_RECORDING,
+  CAPTURE_EVENT_AUDIO_CHUNK,
   CAPTURE_EVENT_ERROR,
   CAPTURE_EVENT_INPUT_DEVICES,
   CAPTURE_EVENT_INPUT_LEVEL,
@@ -322,6 +323,10 @@ async function startRecording() {
     process: processHandle,
     stderr: readline.createInterface({ input: processHandle.stderr }),
     pcmChunks: [],
+    // Half a second at a time: the tray transcribes a long dictation at its pauses.
+    reportAudio: createAudioChunker((offset, audio) => {
+      writeMessage(createCaptureEvent(CAPTURE_EVENT_AUDIO_CHUNK, { offset, audioBase64: audio.toString('base64') }))
+    }),
     captureDevice,
     recentLines: [],
     startedAt: nowMs(),
@@ -352,6 +357,9 @@ async function startRecording() {
   })
   processHandle.stdout.on('data', (chunk) => {
     state.pcmChunks.push(chunk)
+    if (!state.stopping && !state.cancelled) {
+      state.reportAudio(chunk)
+    }
     meterLevel(chunk)
   })
   processHandle.on('error', (error) => {

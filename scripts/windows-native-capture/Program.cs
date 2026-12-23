@@ -166,7 +166,7 @@ internal sealed class WindowsCaptureHelper : IDisposable
         var active = ResolveActiveDevice(devices);
         try
         {
-            _recording = RecordingSession.Start(active, ReportInputLevel);
+            _recording = RecordingSession.Start(active, ReportInputLevel, ReportAudioChunk);
             WriteEvent("recording-state", new
             {
                 phase = "listening",
@@ -324,6 +324,15 @@ internal sealed class WindowsCaptureHelper : IDisposable
         });
     }
 
+    private void ReportAudioChunk(long offset, byte[] audio)
+    {
+        WriteEvent("audio-chunk", new
+        {
+            offset,
+            audioBase64 = Convert.ToBase64String(audio)
+        });
+    }
+
     private void WriteMessage(object payload)
     {
         var line = JsonSerializer.Serialize(payload, JsonOptions);
@@ -394,10 +403,17 @@ internal sealed class RecordingSession : IDisposable
     private readonly Action<double> _reportInputLevel;
     private long _lastLevelReportTicks;
 
-    private RecordingSession(CaptureDevice device, Action<double> reportInputLevel)
+    // Half a second at a time: the tray transcribes a long dictation at its pauses.
+    private const int ChunkBytes = 16000;
+    private readonly Action<long, byte[]> _reportAudioChunk;
+    private readonly MemoryStream _chunk = new();
+    private long _chunkOffset;
+
+    private RecordingSession(CaptureDevice device, Action<double> reportInputLevel, Action<long, byte[]> reportAudioChunk)
     {
         Device = device;
         _reportInputLevel = reportInputLevel;
+        _reportAudioChunk = reportAudioChunk;
         _waveIn = new WaveInEvent
         {
             DeviceNumber = device.Index,
@@ -413,9 +429,9 @@ internal sealed class RecordingSession : IDisposable
     public CaptureDevice Device { get; }
     public DateTimeOffset StartedAt { get; } = DateTimeOffset.UtcNow;
 
-    public static RecordingSession Start(CaptureDevice device, Action<double> reportInputLevel)
+    public static RecordingSession Start(CaptureDevice device, Action<double> reportInputLevel, Action<long, byte[]> reportAudioChunk)
     {
-        var session = new RecordingSession(device, reportInputLevel);
+        var session = new RecordingSession(device, reportInputLevel, reportAudioChunk);
         session._waveIn.StartRecording();
         return session;
     }
@@ -451,6 +467,13 @@ internal sealed class RecordingSession : IDisposable
 
         _writer.Write(args.Buffer, 0, args.BytesRecorded);
         _writer.Flush();
+        _chunk.Write(args.Buffer, 0, args.BytesRecorded);
+        if (_chunk.Length >= ChunkBytes)
+        {
+            _reportAudioChunk(_chunkOffset, _chunk.ToArray());
+            _chunkOffset += _chunk.Length;
+            _chunk.SetLength(0);
+        }
         var nowTicks = Environment.TickCount64;
         // One level per 50 ms buffer: the overlay's waveform follows it live.
         if (nowTicks - Interlocked.Read(ref _lastLevelReportTicks) < 40)

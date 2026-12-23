@@ -203,6 +203,7 @@ Default hotkey env override:
 Current provider config shape:
 
 - `stt.provider`: `local` is the standard app path
+- `stt.local.liveTranscription`: on by default. Long dictations are transcribed at their pauses while you speak, so little is left to do when you stop; anything unexpected falls back to transcribing the whole recording. `DICTATION_TRAY_LIVE_TRANSCRIPTION=0` turns it off. Not used on Linux, or when a paired device does the transcribing
 - `rewrite.provider`: currently `none` or `ollama`
 - `nearbyDucking.enabled`: opt-in LAN-only ducking between DicTray devices on the same network
 - legacy `speech.stt` and top-level `ollama` still load for backward compatibility
