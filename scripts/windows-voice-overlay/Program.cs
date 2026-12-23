@@ -127,10 +127,11 @@ internal sealed class OverlayForm : Form
     private long _presenceStartedAt;
 
     // Cancel: a short decaying horizontal shake, then the fade-out. The overlay
-    // stays dismissed for the rest of that idle notice.
-    private const int ShakeMs = 260;
-    private const double ShakeAmplitude = 6d;
-    private const double ShakeHz = 14d;
+    // stays dismissed for the rest of that idle notice. About three slow, wide
+    // swings: at 14 Hz and ±6 px it read as a flicker, not a shake.
+    private const int ShakeMs = 380;
+    private const double ShakeAmplitude = 8d;
+    private const double ShakeHz = 8d;
     private long _shakeStartedAt = -1;
     private bool _presenceAnimating;
 
@@ -437,11 +438,24 @@ internal sealed class OverlayForm : Form
         {
             return;
         }
-        _widthTarget = width;
-        if (_presence <= 0d && !_presenceAnimating)
+        if (width < _width && _payload.Cancelled == true)
         {
-            // Nothing on screen to animate from.
+            // A cancel keeps its width through the shake and the fade: the
+            // shorter notice still fits, and a shrink under the shake hides it.
+            return;
+        }
+        _widthTarget = width;
+        if (width >= _width || (_presence <= 0d && !_presenceAnimating))
+        {
+            // Growing snaps, so the new text never overflows the card for the
+            // length of a resize; only a shrink animates. A hidden overlay has
+            // nothing to animate from either.
             _width = width;
+            _widthAnimating = false;
+            if (_presence > 0d)
+            {
+                PlaceAtPresence();
+            }
             return;
         }
         _widthFrom = _width;
@@ -648,9 +662,17 @@ internal sealed class OverlayForm : Form
         return note.Length > 0 ? Compact(note) : "Ready";
     }
 
+    /// <summary>
+    /// Widget text is a label, not a sentence: no full stop at the end, even when
+    /// the tray's notice has one ("Dictation was cancelled."). An ellipsis stays.
+    /// </summary>
     private static string Compact(string value, int limit = 48)
     {
         var text = value.Trim();
+        if (text.EndsWith('.') && !text.EndsWith(".."))
+        {
+            text = text[..^1].TrimEnd();
+        }
         return text.Length <= limit ? text : text[..(limit - 1)].Trim() + "…";
     }
 
@@ -828,25 +850,21 @@ internal sealed class OverlayForm : Form
             return;
         }
 
-        // The live level sits WaveTip px from the right edge, rounding off to the
-        // hairline; committed samples slide left from it, one pitch per sample.
+        // The live level runs flat from WaveTip px before the right edge to the
+        // edge itself, where the box cuts it: no rounding off on the right.
+        // Committed samples slide left from it, one pitch per sample.
         var liveX = rect.Right - WaveTip;
         var progress = WaveProgress();
         var maxHalf = (rect.Height / 2f) - 2f;
         const int n = WaveSamples + 4;
         for (var i = 0; i < n; i++)
         {
-            // Points run left to right; i = 0 and i = n - 1 are the pinned ends.
+            // Points run left to right; only i = 0 is pinned to the hairline.
             var age = n - 4 - i;
-            var value = i == 0 || i == n - 1 ? 0f : i >= n - 3 ? _waveLive : WaveAt(age);
+            var value = i == 0 ? 0f : i >= n - 3 ? _waveLive : WaveAt(age);
             if (value <= WaveSilence)
             {
                 value = 0f;
-            }
-            if (i == n - 2)
-            {
-                // A shoulder on the way down makes the end round, not a point.
-                value *= 0.76f;
             }
             var x = i == n - 1 ? rect.Right : i == n - 2 ? liveX + (WaveTip * 0.65f) : i == n - 3 ? liveX : liveX - ((age + progress) * WavePitch);
             var half = value * maxHalf * EdgeTaper(x, rect);
