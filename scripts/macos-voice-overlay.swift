@@ -362,7 +362,7 @@ final class OverlayController: NSObject, NSApplicationDelegate {
   private var shown = false
   private var restFrame = NSRect.zero
   private var pendingHiddenPayload: OverlayPayload?
-  private static let shakeDuration: TimeInterval = 0.26
+  private static let shakeDuration: TimeInterval = 0.38
   private var shakeTimer: Timer?
   private var cancelDismissed = false
 
@@ -490,7 +490,12 @@ final class OverlayController: NSObject, NSApplicationDelegate {
       cancelDismissed = true
       if shown {
         overlayView.payload = payload
-        restFrame = fitted(anchor)
+        // Keep the width through the shake and the fade (a shrink under the
+        // shake hides it); grow only if the notice would not fit.
+        let fit = fitted(anchor)
+        if fit.width > restFrame.width {
+          restFrame = fit
+        }
         window?.setFrame(restFrame, display: true)
         startShake()
       }
@@ -525,7 +530,7 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     return NSRect(x: anchor.midX - width / 2, y: anchor.minY, width: width, height: anchor.height)
   }
 
-  /// Decaying horizontal shake (about 3.5 oscillations, ±6 pt), then the
+  /// Decaying horizontal shake (about 3 slow swings, ±8 pt), then the
   /// fade-out. Its timer runs only for the shake.
   private func startShake() {
     guard let window else {
@@ -549,7 +554,7 @@ final class OverlayController: NSObject, NSApplicationDelegate {
         return
       }
       let decay = 1 - t / OverlayController.shakeDuration
-      let dx = 6 * decay * sin(2 * Double.pi * 14 * t)
+      let dx = 8 * decay * sin(2 * Double.pi * 8 * t)
       window.setFrameOrigin(NSPoint(x: self.restFrame.minX + CGFloat(dx), y: self.restFrame.minY))
     }
   }
@@ -565,8 +570,12 @@ final class OverlayController: NSObject, NSApplicationDelegate {
     let restChanged = rest != restFrame
     restFrame = rest
     if show == shown {
-      if show && restChanged {
-        // Status text changed width: resize smoothly around the same centre.
+      if show && restChanged && rest.width > window.frame.width {
+        // Growing snaps, so the new text never overflows the card for the
+        // length of a resize.
+        window.setFrame(rest, display: true)
+      } else if show && restChanged {
+        // Shorter status text: shrink smoothly around the same centre.
         NSAnimationContext.runAnimationGroup { context in
           context.duration = 0.15
           context.timingFunction = CAMediaTimingFunction(name: .easeOut)

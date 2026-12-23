@@ -127,10 +127,11 @@ internal sealed class OverlayForm : Form
     private long _presenceStartedAt;
 
     // Cancel: a short decaying horizontal shake, then the fade-out. The overlay
-    // stays dismissed for the rest of that idle notice.
-    private const int ShakeMs = 260;
-    private const double ShakeAmplitude = 6d;
-    private const double ShakeHz = 14d;
+    // stays dismissed for the rest of that idle notice. About three slow, wide
+    // swings: at 14 Hz and ±6 px it read as a flicker, not a shake.
+    private const int ShakeMs = 380;
+    private const double ShakeAmplitude = 8d;
+    private const double ShakeHz = 8d;
     private long _shakeStartedAt = -1;
     private bool _presenceAnimating;
 
@@ -437,11 +438,24 @@ internal sealed class OverlayForm : Form
         {
             return;
         }
-        _widthTarget = width;
-        if (_presence <= 0d && !_presenceAnimating)
+        if (width < _width && _payload.Cancelled == true)
         {
-            // Nothing on screen to animate from.
+            // A cancel keeps its width through the shake and the fade: the
+            // shorter notice still fits, and a shrink under the shake hides it.
+            return;
+        }
+        _widthTarget = width;
+        if (width >= _width || (_presence <= 0d && !_presenceAnimating))
+        {
+            // Growing snaps, so the new text never overflows the card for the
+            // length of a resize; only a shrink animates. A hidden overlay has
+            // nothing to animate from either.
             _width = width;
+            _widthAnimating = false;
+            if (_presence > 0d)
+            {
+                PlaceAtPresence();
+            }
             return;
         }
         _widthFrom = _width;
