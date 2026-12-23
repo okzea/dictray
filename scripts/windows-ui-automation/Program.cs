@@ -923,7 +923,8 @@ internal static class UiAutomationActions
             System.Threading.Thread.Sleep(ClipboardSettleDelayMs);
             clipboardSetMs = clipboardSetTimer.ElapsedMilliseconds;
             var pasteTimer = Stopwatch.StartNew();
-            ReleaseHeldModifiers();
+            // A held Ctrl is part of Ctrl+V, so only the others are worth waiting for.
+            ReleaseHeldModifiers(ModifierKeysExceptCtrl);
             SendPasteShortcut();
             lastPasteAt = Environment.TickCount64;
             // A deferred restore already leaves the target time to read the
@@ -1125,17 +1126,17 @@ internal static class UiAutomationActions
     private readonly record struct ClipboardRestoreResult(int Attempts, bool Success, string? Error);
 
     /// <summary>
-    /// Waits until the user lets go of Ctrl, Shift, Alt and Win. Text is ready so
+    /// Waits until the user lets go of the given modifier keys. Text is ready so
     /// soon after the submit shortcut that its keys can still be down, and they
     /// combine with ours: Enter arrives as Shift+Enter, which chat apps take as a
     /// new line instead of sending. Keys still down at the limit are
     /// released here; doing that at once would let the rest of a held shortcut
     /// reach the target, or match another one.
     /// </summary>
-    private static void ReleaseHeldModifiers()
+    private static void ReleaseHeldModifiers(ushort[] keys)
     {
         var timer = Stopwatch.StartNew();
-        while (ModifierKeys.Any(IsKeyDown))
+        while (keys.Any(IsKeyDown))
         {
             if (timer.ElapsedMilliseconds < HeldModifiersLimitMs)
             {
@@ -1143,7 +1144,7 @@ internal static class UiAutomationActions
                 continue;
             }
 
-            foreach (var key in ModifierKeys.Where(IsKeyDown))
+            foreach (var key in keys.Where(IsKeyDown))
             {
                 // Without the extended flag, a right Ctrl or Alt is released as the left one.
                 var extended = key is 0xA3 or 0xA5 or 0x5B or 0x5C ? KeyeventfExtendedKey : 0u;
@@ -1157,6 +1158,7 @@ internal static class UiAutomationActions
 
     // Left and right Shift, Ctrl and Alt, then left and right Win.
     private static readonly ushort[] ModifierKeys = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C];
+    private static readonly ushort[] ModifierKeysExceptCtrl = [0xA0, 0xA1, 0xA4, 0xA5, 0x5B, 0x5C];
 
     private static bool IsKeyDown(ushort virtualKey) => (GetAsyncKeyState(virtualKey) & 0x8000) != 0;
 
@@ -1277,7 +1279,7 @@ internal static class UiAutomationActions
         var trimmed = text.Trim();
         if (SpecialKeyCodes.TryGetValue(trimmed, out var virtualKey))
         {
-            ReleaseHeldModifiers();
+            ReleaseHeldModifiers(ModifierKeys);
             keybd_event(virtualKey, 0, 0, UIntPtr.Zero);
             keybd_event(virtualKey, 0, KeyeventfKeyup, UIntPtr.Zero);
             return;
