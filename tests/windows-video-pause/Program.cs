@@ -234,6 +234,72 @@ Case("restarted and paused again, then dictation ends before settling, stays pau
     Is(world.Video.Playing, false, "playing");
 });
 
+Case("a player that ignores our pause is not started after the user pauses it", () =>
+{
+    var world = new World { ConfirmMs = 60 };
+    world.Video.IgnoresPause = true;
+    var pauser = world.Pauser();
+    pauser.Begin(0.3f);
+    pauser.Work.Wait();
+    Is(world.Video.Playing, true, "still playing");
+    world.Video.Set(playing: false);
+    Is(pauser.ResumeAsync().Result, 0, "resumed");
+    Is(world.Video.Playing, false, "playing");
+});
+
+Case("a player that ignores our pause does not hold up the restore", () =>
+{
+    var world = new World { ConfirmMs = 60 };
+    world.Video.IgnoresPause = true;
+    var pauser = world.Pauser();
+    pauser.Begin(0.3f);
+    world.Video.PauseAsked.Wait();
+    pauser.Cancel();
+    var watch = System.Diagnostics.Stopwatch.StartNew();
+    Is(pauser.ResumeAsync().Result, 0, "resumed");
+    Is(watch.ElapsedMilliseconds < 500, true, "gives up");
+    Is(world.Video.Playing, true, "playing");
+});
+
+void SkippedWhileSettling(string name, double seconds, bool cancel, bool resumes) => Case(name, () =>
+{
+    var world = new World { SettleMs = 300 };
+    var pauser = world.Pauser();
+    pauser.Begin(0.3f);
+    world.Video.PauseAsked.Wait();
+    Thread.Sleep(60);
+    Is(pauser.Work.IsCompleted, false, "still settling");
+    world.Video.Position += TimeSpan.FromSeconds(seconds);
+    if (cancel)
+    {
+        pauser.Cancel();
+    }
+    else
+    {
+        pauser.Work.Wait();
+    }
+    Is(pauser.ResumeAsync().Result, resumes ? 1 : 0, "resumed");
+    Is(world.Video.Playing, resumes, "playing");
+});
+
+SkippedWhileSettling("skipped ahead right after our pause stays paused", 5, false, false);
+SkippedWhileSettling("skipped back right after our pause stays paused", -5, false, false);
+SkippedWhileSettling("skipped, then dictation ends before settling, stays paused", 5, true, false);
+SkippedWhileSettling("a player that corrects its position still resumes", 0.3, false, true);
+SkippedWhileSettling("a corrected position before settling still resumes", 0.3, true, true);
+
+Case("only a position reported since the pause tells a move", () =>
+{
+    var at = DateTimeOffset.UnixEpoch.AddYears(50);
+    var before = new MediaSnapshot("Clip", false, true, false, true, TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(300), at);
+    var paused = before with { Playing = false, Paused = true, LivePosition = null };
+    Is(VideoRules.Moved(before, paused, TimeSpan.Zero), false, "old position");
+    Is(VideoRules.Moved(before, paused with { UpdatedAt = at.AddSeconds(280) }, TimeSpan.Zero), true, "new position");
+    Is(VideoRules.Moved(before with { LivePosition = null }, paused with { UpdatedAt = at.AddSeconds(280) }, TimeSpan.Zero), false, "no timeline");
+    var late = paused with { UpdatedAt = at.AddSeconds(281), Position = TimeSpan.FromSeconds(303) };
+    Is(VideoRules.Moved(before, late, TimeSpan.FromSeconds(1)), false, "played on until a slow pause");
+});
+
 void Recorded(string name, Action<string> body) => Case(name, () =>
 {
     var path = Path.Combine(Path.GetTempPath(), $"dictray-record-{Guid.NewGuid():N}", "app-duck.json");
@@ -322,12 +388,13 @@ internal sealed class World : IMediaSystem, IVideoAudio
     public string Site { get; init; } = " - YouTube";
     public int FadeMs { get; init; }
     public int SettleMs { get; init; } = 20;
+    public int ConfirmMs { get; init; } = 1000;
     public Action? OnFade { get; set; }
     public ManualResetEventSlim Fading { get; } = new();
 
     public World() => Video.Log = Log;
 
-    public VideoPauser Pauser() => new(this, this, pollMs: 5, settleMs: SettleMs, confirmMs: 1000);
+    public VideoPauser Pauser() => new(this, this, pollMs: 5, settleMs: SettleMs, confirmMs: ConfirmMs);
 
     public Task<IReadOnlyList<IMediaSession>> SessionsAsync() => Task.FromResult<IReadOnlyList<IMediaSession>>([Video]);
 
@@ -351,7 +418,17 @@ internal sealed class FakeSession : IMediaSession
     public string Title { get; set; } = "Clip";
     public bool Playing { get; private set; } = true;
     public bool Closed { get; set; }
-    public TimeSpan Position { get; set; } = TimeSpan.FromSeconds(5);
+    public bool IgnoresPause { get; set; }
+    public TimeSpan Position
+    {
+        get;
+        set
+        {
+            field = value;
+            _updatedAt = DateTimeOffset.UtcNow;
+        }
+    } = TimeSpan.FromSeconds(5);
+    private DateTimeOffset _updatedAt = DateTimeOffset.UnixEpoch;
     public int PauseDelayMs { get; set; }
     public ManualResetEventSlim PauseAsked { get; } = new();
     public List<string> Log { get; set; } = [];
@@ -365,12 +442,16 @@ internal sealed class FakeSession : IMediaSession
     }
 
     public Task<MediaSnapshot?> ReadAsync() => Task.FromResult(
-        Closed ? null : new MediaSnapshot(Title, false, Playing, !Playing, true, Position));
+        Closed ? null : new MediaSnapshot(Title, false, Playing, !Playing, true, Position, Position, _updatedAt));
 
     public Task<bool> PauseAsync()
     {
         Log.Add("pause");
-        if (PauseDelayMs == 0)
+        if (IgnoresPause)
+        {
+            // Reports nothing and plays on.
+        }
+        else if (PauseDelayMs == 0)
         {
             Set(false);
         }
