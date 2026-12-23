@@ -148,6 +148,10 @@ final class Ducker {
   private var listenersInstalled = false
   private var watchdog: DispatchSourceTimer?
   private var silentSince: Date?
+  // The tap has delivered sound during this duck, so the permission is there
+  // and any later silence is real: a paused video keeps its output open.
+  private var heard = false
+  private var lastCallbacks = 0
 
   // Shared with the IO thread; aligned 32-bit loads and stores are atomic on
   // the platforms this runs on.
@@ -201,6 +205,7 @@ final class Ducker {
   }
 
   private func start() throws {
+    heard = false
     included = otherProcessObjects()
     // No other process has opened audio: nothing to duck, no tap.
     if included.isEmpty { return }
@@ -355,7 +360,10 @@ final class Ducker {
     guard othersPlaying() else { return }
     let deadline = Date().addingTimeInterval(permissionProbeSeconds)
     while Date() < deadline {
-      if peakInput > 0 { return }
+      if peakInput > 0 {
+        heard = true
+        return
+      }
       Thread.sleep(forTimeInterval: 0.05)
     }
     teardown()
@@ -373,12 +381,17 @@ final class Ducker {
 
   private func watchdogTick() {
     guard active else { return }
+    let stalled = callbacks == lastCallbacks
+    lastCallbacks = callbacks
     if peakInput > 0 {
+      heard = true
       peakInput = 0
       silentSince = nil
       return
     }
-    guard othersPlaying() else {
+    // A stalled device replays nothing while the tap still mutes the apps, so
+    // that counts even after sound was heard.
+    guard stalled || !heard, othersPlaying() else {
       silentSince = nil
       return
     }
@@ -386,7 +399,9 @@ final class Ducker {
     let since = silentSince ?? now
     silentSince = since
     if now.timeIntervalSince(since) >= permissionProbeSeconds {
-      log("the tap reads silence while apps play (System Audio Recording permission?); restoring")
+      log(stalled
+        ? "the output device stopped while apps play; restoring"
+        : "the tap reads silence while apps play (System Audio Recording permission?); restoring")
       teardown()
     }
   }

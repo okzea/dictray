@@ -173,6 +173,11 @@ function parseFocusedWindow(stdout = '') {
   }
 }
 
+export async function macosWindowTitles(bundleId) {
+  const payload = await runUiHelper('window-titles', [bundleId])
+  return Array.isArray(payload?.titles) ? payload.titles : []
+}
+
 export class MacosUiAutomationBridge {
   async checkHealth() {
     try {
