@@ -4,6 +4,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { powershellArgs, powershellEnv } from './script-process.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const SAMPLE_RATE = 44100
@@ -66,22 +67,13 @@ const PLAYER_CANDIDATES = [
   {
     command: 'powershell.exe',
     platforms: ['win32'],
-    args: (filePath) => [
-      '-NoProfile',
-      '-ExecutionPolicy',
-      'Bypass',
-      '-Command',
-      `$player = New-Object System.Media.SoundPlayer ${powershellSingleQuoted(filePath)}; $player.PlaySync()`
-    ]
+    args: () => powershellArgs('$player = New-Object System.Media.SoundPlayer $env:DICTRAY_EARCON_PATH; $player.PlaySync()'),
+    env: (filePath) => powershellEnv({ DICTRAY_EARCON_PATH: filePath })
   }
 ]
 
 function shellQuote(value) {
   return `'${String(value || '').replace(/'/g, `'\\''`)}'`
-}
-
-function powershellSingleQuoted(value) {
-  return `'${String(value || '').replace(/'/g, "''")}'`
 }
 
 function commandAvailable(command) {
@@ -319,6 +311,7 @@ export function createEarconPlayer({ logger = null } = {}) {
       const child = spawn(player.command, player.args(filePath), {
         detached: detachPlayer,
         stdio: 'ignore',
+        env: player.env?.(filePath) || process.env,
         windowsHide: true
       })
       child.once('error', (error) => {
