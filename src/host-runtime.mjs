@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from '
 import os from 'node:os'
 import path from 'node:path'
 import { projectRoot } from './runtime-paths.mjs'
+import { appleScriptArgs, powershellArgs, powershellEnv } from './script-process.mjs'
 
 function xdgConfigHome() {
   return String(process.env.XDG_CONFIG_HOME || '').trim() || path.join(os.homedir(), '.config')
@@ -429,14 +430,6 @@ function copyTextToWindowsClipboard(text) {
   }
 }
 
-function appleScriptString(value) {
-  return `"${String(value || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
-}
-
-function powershellSingleQuoted(value) {
-  return `'${String(value || '').replace(/'/g, "''")}'`
-}
-
 // Hands a path or URL to the desktop's default handler, the way Electron's
 // shell.openPath and shell.openExternal would.
 function openWithSystemHandler(target) {
@@ -448,13 +441,9 @@ function openWithSystemHandler(target) {
     if (process.platform === 'darwin') {
       spawnDetached('open', [value])
     } else if (process.platform === 'win32') {
-      spawnDetached('powershell.exe', [
-        '-NoProfile',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-Command',
-        `Start-Process -FilePath ${powershellSingleQuoted(value)}`
-      ])
+      spawnDetached('powershell.exe', powershellArgs('Start-Process -FilePath $env:DICTRAY_OPEN_TARGET'), {
+        env: powershellEnv({ DICTRAY_OPEN_TARGET: value })
+      })
     } else {
       spawnDetached('xdg-open', [value])
     }
@@ -502,6 +491,12 @@ class HeadlessNotification {
   }
 }
 
+const MACOS_NOTIFICATION_SCRIPT = [
+  'on run argv',
+  'display notification (item -1 of argv) with title (item -2 of argv)',
+  'end run'
+]
+
 class MacosNotification {
   constructor({ title = '', body = '' } = {}) {
     this.title = String(title || '').trim() || 'DicTray'
@@ -514,13 +509,30 @@ class MacosNotification {
 
   show() {
     try {
-      spawnDetached('osascript', [
-        '-e',
-        `display notification ${appleScriptString(this.body || '')} with title ${appleScriptString(this.title)}`
-      ])
+      spawnDetached('osascript', appleScriptArgs(MACOS_NOTIFICATION_SCRIPT, [this.title, this.body]))
     } catch {
       // ignore notification failures
     }
+  }
+}
+
+const WINDOWS_NOTIFICATION_SCRIPT = [
+  'Add-Type -AssemblyName System.Windows.Forms',
+  'Add-Type -AssemblyName System.Drawing',
+  '$n = New-Object System.Windows.Forms.NotifyIcon',
+  '$n.Icon = [System.Drawing.SystemIcons]::Application',
+  '$n.Visible = $true',
+  '$n.ShowBalloonTip(3500, $env:DICTRAY_NOTIFICATION_TITLE, $env:DICTRAY_NOTIFICATION_BODY, [System.Windows.Forms.ToolTipIcon]::Info)',
+  'Start-Sleep -Milliseconds 4200',
+  '$n.Dispose()'
+].join('; ')
+
+// Apart from show(), so a test can run the script without a notification.
+export function windowsNotificationProcess({ title, body }) {
+  return {
+    command: 'powershell.exe',
+    args: powershellArgs(WINDOWS_NOTIFICATION_SCRIPT),
+    env: powershellEnv({ DICTRAY_NOTIFICATION_TITLE: title, DICTRAY_NOTIFICATION_BODY: body })
   }
 }
 
@@ -536,17 +548,8 @@ class WindowsNotification {
 
   show() {
     try {
-      const script = [
-        'Add-Type -AssemblyName System.Windows.Forms',
-        'Add-Type -AssemblyName System.Drawing',
-        '$n = New-Object System.Windows.Forms.NotifyIcon',
-        '$n.Icon = [System.Drawing.SystemIcons]::Application',
-        '$n.Visible = $true',
-        `$n.ShowBalloonTip(3500, ${powershellSingleQuoted(this.title)}, ${powershellSingleQuoted(this.body || '')}, [System.Windows.Forms.ToolTipIcon]::Info)`,
-        'Start-Sleep -Milliseconds 4200',
-        '$n.Dispose()'
-      ].join('; ')
-      spawnDetached('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', script])
+      const { command, args, env } = windowsNotificationProcess(this)
+      spawnDetached(command, args, { env })
     } catch {
       // ignore notification failures
     }
