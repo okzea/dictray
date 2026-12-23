@@ -42,7 +42,9 @@ internal interface IVideoAudio
 /// The playback type is only worth something from native apps: Chromium
 /// reports every page as Music, YouTube included. For a browser, the media
 /// title has to be the title of a window showing a known video site, which
-/// also means the video's tab is the one on screen in that window.
+/// also means the video's tab is the one on screen in that window. YouTube
+/// installed as an app is the exception: its session carries the app's own id
+/// and its window is only titled "YouTube".
 /// </summary>
 internal static class VideoRules
 {
@@ -58,6 +60,11 @@ internal static class VideoRules
         " on Vimeo",
         " | Videos & Movies on Vimeo"
     ];
+
+    // Derived from the app's web address, so it is the same on every machine.
+    // YouTube Music has another one.
+    private const string YouTubeWebAppId = "agimnkijcaahngcdmfeangaknmldooml";
+    private const string WebAppMarker = "._crx_";
 
     // Never paused, whatever they report.
     private static readonly string[] CallApps =
@@ -81,9 +88,17 @@ internal static class VideoRules
             {
                 continue;
             }
-            var window = windows.FirstOrDefault((candidate) =>
-                candidate.ProcessName.Equals(processName, StringComparison.OrdinalIgnoreCase)
-                && ShowsVideo(candidate.Title, media.Title));
+            var own = windows.Where((candidate) =>
+                candidate.ProcessName.Equals(processName, StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (IsYouTubeWebApp(appId))
+            {
+                // The window only tells which browser process to fade. Without
+                // one the video still pauses, from the ducked level.
+                var app = own.FirstOrDefault((candidate) => Normalize(candidate.Title) == "YouTube")
+                    ?? own.FirstOrDefault((candidate) => IsYouTubeTitle(Normalize(candidate.Title)));
+                return new VideoMatch(appId, app?.ProcessId ?? 0);
+            }
+            var window = own.FirstOrDefault((candidate) => ShowsVideo(candidate.Title, media.Title));
             return window == null ? null : new VideoMatch(appId, window.ProcessId);
         }
 
@@ -102,6 +117,34 @@ internal static class VideoRules
             && now.Title == pausedTitle
             && (pausedAt == null || (now.Position - pausedAt.Value).Duration() < TimeSpan.FromMilliseconds(500));
     }
+
+    /// <summary>
+    /// Windows gets a shortened id, with characters cut from the middle
+    /// (agimnkijcamfeangaknmldooml), so both ends have to fit the full one.
+    /// </summary>
+    private static bool IsYouTubeWebApp(string appId)
+    {
+        var marker = appId.IndexOf(WebAppMarker, StringComparison.OrdinalIgnoreCase);
+        if (marker < 0)
+        {
+            return false;
+        }
+        var id = appId[(marker + WebAppMarker.Length)..].TrimStart('_').Split('.')[0];
+        if (id.Length < 20 || id.Length > YouTubeWebAppId.Length)
+        {
+            return false;
+        }
+        var start = 0;
+        while (start < id.Length && id[start] == YouTubeWebAppId[start])
+        {
+            start++;
+        }
+        return YouTubeWebAppId.EndsWith(id[start..], StringComparison.Ordinal);
+    }
+
+    private static bool IsYouTubeTitle(string title) =>
+        title.StartsWith("YouTube - ", StringComparison.Ordinal)
+        || title.EndsWith(" - YouTube", StringComparison.Ordinal);
 
     private static bool ShowsVideo(string windowTitle, string mediaTitle)
     {

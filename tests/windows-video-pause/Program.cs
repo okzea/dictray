@@ -41,6 +41,30 @@ Case("identifies video sites from the window that shows them", () =>
     Is(IsVideo("MSEdge", "Big Buck Bunny", "Big Buck Bunny - YouTube and 2 more pages - Personal - Microsoft Edge", process: "msedge"), true, "Edge");
 });
 
+Case("identifies the installed YouTube app from its id", () =>
+{
+    var media = new MediaSnapshot("Some video", false, true, false, true, TimeSpan.Zero);
+    AppWindow[] windows =
+    [
+        new AppWindow(3, "chrome", "Inbox - Google Chrome"),
+        new AppWindow(4, "notepad", "YouTube"),
+        new AppWindow(7, "chrome", "YouTube")
+    ];
+    uint? Fades(string appId, params AppWindow[] shown) => VideoRules.Identify(appId, media, shown)?.WindowProcessId;
+
+    Is(Fades("Chrome._crx_agimnkijcamfeangaknmldooml", windows), 7u, "as Windows reports it");
+    Is(Fades("Chrome._crx_agimnkijcaahngcdmfeangaknmldooml", windows), 7u, "full id");
+    Is(Fades("MSEdge._crx_agimnkijcamfeangaknmldooml", new AppWindow(9, "msedge", "YouTube - Some video")), 9u, "Edge");
+    Is(Fades("Chrome._crx_agimnkijcamfeangaknmldooml"), 0u, "no window found");
+    Is(VideoRules.Identify("Chrome._crx_agimnkijcamfeangaknmldooml", media with { Playing = false, Paused = true }, windows), null, "paused");
+    Is(VideoRules.Identify("Chrome._crx_agimnkijcamfeangaknmldooml", media with { CanPause = false }, windows), null, "cannot pause");
+    // YouTube Music, full and shortened, then another app (Google News).
+    Is(Fades("Chrome._crx_cinhimbnkkaeohfgghhklpknlkffjgod", windows), null, "YouTube Music, full id");
+    Is(Fades("Chrome._crx_cinhimbnkkghhklpknlkffjgod", windows), null, "YouTube Music");
+    Is(Fades("Chrome._crx_kfgapjallbgmlhlhokknljkgho", windows), null, "another app");
+    Is(Fades("Chrome._crx_agimnkijcaooml", windows), null, "too short to tell");
+});
+
 Case("leaves music, calls and anything unsure alone", () =>
 {
     Is(IsVideo("Chrome", "A Song", "A Song - YouTube Music" + Tail), false, "YouTube Music");
