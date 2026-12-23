@@ -148,6 +148,9 @@ final class Ducker {
   private var listenersInstalled = false
   private var watchdog: DispatchSourceTimer?
   private var silentSince: Date?
+  // The tap has delivered sound during this duck, so the permission is there
+  // and any later silence is real: a paused video keeps its output open.
+  private var heard = false
 
   // Shared with the IO thread; aligned 32-bit loads and stores are atomic on
   // the platforms this runs on.
@@ -201,6 +204,7 @@ final class Ducker {
   }
 
   private func start() throws {
+    heard = false
     included = otherProcessObjects()
     // No other process has opened audio: nothing to duck, no tap.
     if included.isEmpty { return }
@@ -355,7 +359,10 @@ final class Ducker {
     guard othersPlaying() else { return }
     let deadline = Date().addingTimeInterval(permissionProbeSeconds)
     while Date() < deadline {
-      if peakInput > 0 { return }
+      if peakInput > 0 {
+        heard = true
+        return
+      }
       Thread.sleep(forTimeInterval: 0.05)
     }
     teardown()
@@ -372,8 +379,9 @@ final class Ducker {
   }
 
   private func watchdogTick() {
-    guard active else { return }
+    guard active, !heard else { return }
     if peakInput > 0 {
+      heard = true
       peakInput = 0
       silentSince = nil
       return
