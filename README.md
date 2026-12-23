@@ -351,6 +351,7 @@ errors.
 
 - While push-to-talk is actively recording, output volume can be ducked and then restored to the exact prior level when capture stops.
 - Ducking defaults to enabled at `30%`, and you can change or disable it from the tray or via `dictation.duckingEnabled` / `dictation.duckingLevel` in config.
+- On Windows, a video that is playing fades out and pauses instead of being ducked, then resumes and fades back up when capture stops. This covers YouTube and Vimeo in Chrome or Edge when the video's tab is the one showing in its window, and native apps that report video to Windows, such as Media Player. Music, calls and anything not clearly identified as video are ducked as usual. A video you touched while it was paused is left as you put it. It follows the ducking setting; macOS and Linux only duck.
 - Nearby ducking is disabled by default and only sends start, heartbeat, and stop events; no audio, transcript, clipboard, or app content is sent.
 - The default config uses `stt.provider = local` with `scripts/faster_whisper_cli.py`.
 - Legacy `local-http` / `http` STT configs are treated as `local` during config loading so existing installations keep working.

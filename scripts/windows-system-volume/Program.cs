@@ -337,8 +337,9 @@ internal interface IAudioEndpointVolume
 ///
 /// Long-running. stdin takes one command per line, each answered by one JSON
 /// line on stdout:
-///   duck LEVEL      other apps play at LEVEL (0..1) of their own volume
-///   restore         puts back every session we lowered
+///   duck LEVEL      other apps play at LEVEL (0..1) of their own volume;
+///                   videos then fade out and pause, after the reply
+///   restore         resumes those videos and puts back every session we lowered
 /// When stdin closes (DicTray quit or crashed) it restores and exits.
 /// </summary>
 internal static class AppDucker
@@ -348,15 +349,24 @@ internal static class AppDucker
     private const int DuckStepMs = 20;
     private const int RestoreSteps = 12;
     private const int RestoreStepMs = 25;
+    private const int VideoFadeSteps = 15;
+    private const int VideoLiftSteps = 4;
+    // How long a restore waits for a video to play again before the sound
+    // comes back, so the video is part of the fade up.
+    private const int ResumeHeadStartMs = 150;
 
     private sealed class DuckedSession
     {
+        public required uint ProcessId { get; init; }
         public required IChannelAudioVolume Volume { get; init; }
         public required float[] Original { get; init; }
         public float[] Applied { get; set; } = [];
     }
 
+    // Used by the command loop, and by the video fade while it runs: every
+    // command stops the fade first, so never by both.
     private static readonly Dictionary<string, DuckedSession> Ducked = new();
+    private static readonly VideoPauser Videos = new(new WindowsMediaSystem(), new VideoAudio());
 
     public static int Run(int rootPid)
     {
@@ -386,10 +396,13 @@ internal static class AppDucker
                         {
                             excluded.UnionWith(ProcessTree.Collect(rootPid));
                         }
+                        Videos.Cancel();
                         Reply(new { ok = true, ducked = Duck(level, excluded) });
+                        Videos.Begin(level);
                         break;
                     case "restore":
-                        Reply(new { ok = true, restored = Restore() });
+                        var (restored, resumed) = RestoreAll();
+                        Reply(new { ok = true, restored, resumed });
                         break;
                     default:
                         Reply(new { ok = false, error = $"Unknown duck-apps command \"{parts[0]}\"." });
@@ -404,7 +417,7 @@ internal static class AppDucker
 
         try
         {
-            Restore();
+            RestoreAll();
         }
         catch
         {
@@ -431,6 +444,66 @@ internal static class AppDucker
     {
         Console.Out.WriteLine(JsonSerializer.Serialize(payload));
         Console.Out.Flush();
+    }
+
+    private static (int Restored, int Resumed) RestoreAll()
+    {
+        Videos.Cancel();
+        var resume = Videos.ResumeAsync();
+        Task.WaitAny(resume, Task.Delay(ResumeHeadStartMs));
+        var restored = Restore();
+        return (restored, resume.GetAwaiter().GetResult());
+    }
+
+    /// <summary>Moves the ducked sessions of paused videos, a browser's audio process included.</summary>
+    private sealed class VideoAudio : IVideoAudio
+    {
+        public void FadeOut(IReadOnlyList<VideoMatch> videos, CancellationToken cancel) =>
+            Move(videos, 0f, VideoFadeSteps, cancel);
+
+        public void Lift(IReadOnlyList<VideoMatch> videos, float level) =>
+            Move(videos, level, VideoLiftSteps, CancellationToken.None);
+
+        private static void Move(IReadOnlyList<VideoMatch> videos, float level, int steps, CancellationToken cancel)
+        {
+            var trees = videos.Where((video) => video.WindowProcessId > 0)
+                .SelectMany((video) => ProcessTree.Collect((int)video.WindowProcessId))
+                .ToHashSet();
+            var apps = videos.Where((video) => video.WindowProcessId == 0).Select((video) => video.AppId).ToArray();
+            var sessions = new List<(DuckedSession Session, float[] From, float[] To)>();
+            foreach (var session in Ducked.Values)
+            {
+                if (!trees.Contains(session.ProcessId)
+                    && !apps.Any((appId) => WindowsMediaSystem.ProcessIsApp(session.ProcessId, appId)))
+                {
+                    continue;
+                }
+                try
+                {
+                    var current = ReadVolumes(session.Volume);
+                    if (SameVolumes(current, session.Applied))
+                    {
+                        sessions.Add((session, current, session.Original.Select((value) => value * level).ToArray()));
+                    }
+                }
+                catch
+                {
+                    // The app closed while ducked.
+                }
+            }
+
+            for (var step = 1; step <= steps && !cancel.IsCancellationRequested; step++)
+            {
+                foreach (var (session, from, to) in sessions)
+                {
+                    session.Applied = SetStep(session.Volume, from, to, (float)step / steps);
+                }
+                if (step < steps && sessions.Count > 0)
+                {
+                    Thread.Sleep(DuckStepMs);
+                }
+            }
+        }
     }
 
     private static int Duck(float level, HashSet<uint> excluded)
@@ -481,7 +554,7 @@ internal static class AppDucker
             }
             else
             {
-                known = new DuckedSession { Volume = volume, Original = current };
+                known = new DuckedSession { ProcessId = pid, Volume = volume, Original = current };
                 Ducked[instanceId] = known;
             }
 
@@ -531,26 +604,11 @@ internal static class AppDucker
             return;
         }
 
-        var context = Guid.Empty;
         for (var step = 1; step <= steps; step++)
         {
-            var t = (float)step / steps;
             foreach (var (volume, from, to) in moves)
             {
-                var values = new float[to.Length];
-                for (var channel = 0; channel < to.Length; channel++)
-                {
-                    var start = channel < from.Length ? from[channel] : to[channel];
-                    values[channel] = Math.Clamp(start + (to[channel] - start) * t, 0f, 1f);
-                }
-                try
-                {
-                    volume.SetAllVolumes((uint)values.Length, values, ref context);
-                }
-                catch
-                {
-                    // The app closed mid-ramp.
-                }
+                SetStep(volume, from, to, (float)step / steps);
             }
 
             if (step < steps)
@@ -558,6 +616,26 @@ internal static class AppDucker
                 Thread.Sleep(stepMs);
             }
         }
+    }
+
+    private static float[] SetStep(IChannelAudioVolume volume, float[] from, float[] to, float t)
+    {
+        var context = Guid.Empty;
+        var values = new float[to.Length];
+        for (var channel = 0; channel < to.Length; channel++)
+        {
+            var start = channel < from.Length ? from[channel] : to[channel];
+            values[channel] = Math.Clamp(start + (to[channel] - start) * t, 0f, 1f);
+        }
+        try
+        {
+            volume.SetAllVolumes((uint)values.Length, values, ref context);
+        }
+        catch
+        {
+            // The app closed mid-ramp.
+        }
+        return values;
     }
 
     private static float[] ReadVolumes(IChannelAudioVolume volume)
