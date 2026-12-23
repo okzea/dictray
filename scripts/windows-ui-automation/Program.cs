@@ -682,6 +682,9 @@ internal static class UiAutomationActions
     private const int FocusSettleDelayMs = 20;
     private const int ClipboardSettleDelayMs = 10;
     private const int PasteSettleDelayMs = 40;
+    // Keys sent after a paste (Enter) must not reach the target before the paste has.
+    private const int KeysAfterPasteDelayMs = 80;
+    private static long lastPasteAt = -KeysAfterPasteDelayMs;
     private const int ClipboardRetryAttempts = 8;
     private const int ClipboardRetryDelayMs = 20;
     private const int DeferredClipboardRestoreDelayMs = 750;
@@ -884,7 +887,13 @@ internal static class UiAutomationActions
             clipboardSetMs = clipboardSetTimer.ElapsedMilliseconds;
             var pasteTimer = Stopwatch.StartNew();
             SendPasteShortcut();
-            System.Threading.Thread.Sleep(PasteSettleDelayMs);
+            lastPasteAt = Environment.TickCount64;
+            // A deferred restore already leaves the target time to read the
+            // clipboard, so the text is in and there is nothing to wait for.
+            if (!DeferClipboardRestore)
+            {
+                System.Threading.Thread.Sleep(PasteSettleDelayMs);
+            }
             pasteShortcutMs = pasteTimer.ElapsedMilliseconds;
         }
         finally
@@ -1179,7 +1188,8 @@ internal static class UiAutomationActions
         {
             SetFocus(window, target);
         }
-        System.Threading.Thread.Sleep(FocusSettleDelayMs);
+        var sincePaste = Environment.TickCount64 - lastPasteAt;
+        System.Threading.Thread.Sleep((int)Math.Max(FocusSettleDelayMs, KeysAfterPasteDelayMs - sincePaste));
 
         // SendKeys.SendWait drives a journal playback hook that only completes
         // when the calling thread pumps messages. This helper is a console STA
