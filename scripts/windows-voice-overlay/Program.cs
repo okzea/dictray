@@ -69,6 +69,8 @@ internal sealed class OverlayForm : Form
 {
     private const double VisibleOpacity = 0.88;
     private const int PollMs = 120;
+    // While listening the poll also drives the waveform, so it runs at its frame rate.
+    private const int ListeningPollMs = 33;
     // Row layout: horizontal inner padding and the gap before the waveform.
     private const int PadX = 24;
     private const int TextWaveGap = 16;
@@ -146,12 +148,14 @@ internal sealed class OverlayForm : Form
     private bool _cancelDismissed;
 
     // Waveform: a scrolling history of mic levels drawn as one flat, mirrored
-    // white contour. One sample per poll tick; the frame timer only runs
-    // while the newest sample slides in, and silence pushes no sample, so a quiet
-    // or idle overlay costs nothing beyond the state poll.
+    // white contour. Its right end is live: it follows the mic on every poll, and
+    // every WaveSampleMs its value is committed to the history that scrolls left.
+    // Silence repaints nothing.
     private const int WaveSamples = 30;
     private const float WavePitch = 5f;
-    private const int WaveFrameMs = 40;
+    private const int WaveSampleMs = 120;
+    private const float WaveLiveEase = 0.65f;
+    private const float WaveTip = 9f;
     private const double WaveSilence = 0.08;
     private static readonly Color WaveColor = Color.FromArgb(236, 236, 236);
     private static readonly Color WaveRestColor = Color.FromArgb(72, 72, 72);
@@ -159,11 +163,11 @@ internal sealed class OverlayForm : Form
     private int _waveHead;
     private readonly System.Diagnostics.Stopwatch _waveClock = System.Diagnostics.Stopwatch.StartNew();
     private long _waveSampleAt;
-    private readonly System.Windows.Forms.Timer _waveTimer;
+    private float _waveLive;
     private readonly SolidBrush _waveBrush = new(WaveColor);
     private readonly GraphicsPath _wavePath = new();
-    private readonly PointF[] _curveTop = new PointF[WaveSamples + 2];
-    private readonly PointF[] _curveBottom = new PointF[WaveSamples + 2];
+    private readonly PointF[] _curveTop = new PointF[WaveSamples + 4];
+    private readonly PointF[] _curveBottom = new PointF[WaveSamples + 4];
     private readonly Pen _waveRestPen = new(WaveRestColor, 1f);
 
     public OverlayForm(string statePath)
@@ -187,14 +191,16 @@ internal sealed class OverlayForm : Form
         _presenceTimer = new System.Windows.Forms.Timer { Interval = 16 };
         _presenceTimer.Tick += (_, _) => StepPresence();
 
-        _waveTimer = new System.Windows.Forms.Timer { Interval = WaveFrameMs };
-        _waveTimer.Tick += (_, _) => StepWave();
-
         _pollTimer = new System.Windows.Forms.Timer { Interval = PollMs };
         _pollTimer.Tick += (_, _) =>
         {
             ReloadState();
-            PushWaveSample();
+            var interval = IsListening() ? ListeningPollMs : PollMs;
+            if (_pollTimer.Interval != interval)
+            {
+                _pollTimer.Interval = interval;
+            }
+            StepWave();
         };
         _pollTimer.Start();
 
@@ -338,10 +344,14 @@ internal sealed class OverlayForm : Form
         var phase = (_payload.Phase ?? "idle").Trim();
         if (!_payload.Visible || phase != "idle")
         {
-            // A new turn overrides a cancellation still shaking out, or the end of
-            // that shake would hide the overlay the new turn is showing.
             _cancelDismissed = false;
-            _shakeStartedAt = -1;
+            // Only a new turn stops a cancellation still shaking out, or the end of
+            // that shake would hide the overlay the new turn is showing. The hide
+            // that follows a cancel must not stop it: the fade waits for the shake.
+            if (_payload.Visible && phase != "idle")
+            {
+                _shakeStartedAt = -1;
+            }
         }
         else if (_payload.Cancelled == true && !_cancelDismissed)
         {
@@ -733,13 +743,17 @@ internal sealed class OverlayForm : Form
 
     private void ResetWave()
     {
-        _waveTimer.Stop();
         Array.Clear(_wave);
         _waveHead = 0;
+        _waveLive = 0f;
     }
 
     private bool WaveSilent()
     {
+        if (_waveLive > WaveSilence)
+        {
+            return false;
+        }
         foreach (var value in _wave)
         {
             if (value > WaveSilence)
@@ -750,7 +764,7 @@ internal sealed class OverlayForm : Form
         return true;
     }
 
-    private void PushWaveSample()
+    private void StepWave()
     {
         if (!IsListening())
         {
@@ -759,53 +773,41 @@ internal sealed class OverlayForm : Form
 
         var level = Math.Clamp(_payload.InputLevel ?? 0, 0, 1);
         // Perceptual lift: quiet speech should still move the contour.
-        var sample = (float)Math.Pow(level, 0.7);
-        if (sample <= WaveSilence && WaveSilent())
+        var target = (float)Math.Pow(level, 0.7);
+        if (target <= WaveSilence && WaveSilent())
         {
             // A flat line scrolling into a flat line changes no pixel.
             return;
         }
 
-        _wave[_waveHead] = sample;
-        _waveHead = (_waveHead + 1) % WaveSamples;
-        _waveSampleAt = _waveClock.ElapsedMilliseconds;
-        if (!_waveTimer.Enabled)
+        _waveLive += (target - _waveLive) * WaveLiveEase;
+        var now = _waveClock.ElapsedMilliseconds;
+        var elapsed = now - _waveSampleAt;
+        if (elapsed >= WaveSampleMs)
         {
-            _waveTimer.Start();
+            _wave[_waveHead] = _waveLive;
+            _waveHead = (_waveHead + 1) % WaveSamples;
+            // Carry the overshoot so the scroll speed stays even; after a pause,
+            // start afresh.
+            _waveSampleAt = elapsed < WaveSampleMs * 2 ? _waveSampleAt + WaveSampleMs : now;
         }
         Invalidate(WaveRect());
     }
 
     private float WaveProgress() =>
-        Math.Clamp((_waveClock.ElapsedMilliseconds - _waveSampleAt) / (float)PollMs, 0f, 1f);
-
-    private void StepWave()
-    {
-        Invalidate(WaveRect());
-        // Stop once the newest sample has finished sliding in: nothing moves until
-        // the next sample, which restarts the timer.
-        if (WaveProgress() >= 1f)
-        {
-            _waveTimer.Stop();
-        }
-    }
+        Math.Clamp((_waveClock.ElapsedMilliseconds - _waveSampleAt) / (float)WaveSampleMs, 0f, 1f);
 
     private const float WaveFadeLeft = 22f;
-    private const float WaveFadeRight = 6f;
 
     /// <summary>
-    /// Amplitude falloff near the edges: the contour narrows into the hairline
-    /// over the last 22 px on the left (old samples leaving) and 6 px on the
-    /// right (new ones entering), instead of being cut by the clip.
+    /// Amplitude falloff on the left: the contour narrows into the hairline over
+    /// the last 22 px as old samples leave, instead of being cut by the clip. The
+    /// right end is the live level, so nothing may flatten it.
     /// </summary>
     private static float EdgeTaper(float x, Rectangle rect)
     {
-        static float Smooth(float t)
-        {
-            t = Math.Clamp(t, 0f, 1f);
-            return t * t * (3f - (2f * t));
-        }
-        return Smooth((x - rect.Left) / WaveFadeLeft) * Smooth((rect.Right - x) / WaveFadeRight);
+        var t = Math.Clamp((x - rect.Left) / WaveFadeLeft, 0f, 1f);
+        return t * t * (3f - (2f * t));
     }
 
     private float WaveAt(int age) => _wave[(_waveHead - 1 - age + (WaveSamples * 2)) % WaveSamples];
@@ -826,21 +828,27 @@ internal sealed class OverlayForm : Form
             return;
         }
 
-        // Newest sample enters at the right edge and slides one pitch left over a
-        // poll interval, so the history scrolls continuously between samples.
-        var slide = (1f - WaveProgress()) * WavePitch;
+        // The live level sits WaveTip px from the right edge, rounding off to the
+        // hairline; committed samples slide left from it, one pitch per sample.
+        var liveX = rect.Right - WaveTip;
+        var progress = WaveProgress();
         var maxHalf = (rect.Height / 2f) - 2f;
-        const int n = WaveSamples + 2;
+        const int n = WaveSamples + 4;
         for (var i = 0; i < n; i++)
         {
             // Points run left to right; i = 0 and i = n - 1 are the pinned ends.
-            var age = n - 2 - i;
-            var value = i == 0 || i == n - 1 ? 0f : WaveAt(age);
+            var age = n - 4 - i;
+            var value = i == 0 || i == n - 1 ? 0f : i >= n - 3 ? _waveLive : WaveAt(age);
             if (value <= WaveSilence)
             {
                 value = 0f;
             }
-            var x = rect.Right - (age * WavePitch) + slide;
+            if (i == n - 2)
+            {
+                // A shoulder on the way down makes the end round, not a point.
+                value *= 0.76f;
+            }
+            var x = i == n - 1 ? rect.Right : i == n - 2 ? liveX + (WaveTip * 0.65f) : i == n - 3 ? liveX : liveX - ((age + progress) * WavePitch);
             var half = value * maxHalf * EdgeTaper(x, rect);
             _curveTop[i] = new PointF(x, mid - half);
             _curveBottom[n - 1 - i] = new PointF(x, mid + half);
@@ -861,7 +869,6 @@ internal sealed class OverlayForm : Form
         if (disposing)
         {
             _pollTimer.Dispose();
-            _waveTimer.Dispose();
             _presenceTimer.Dispose();
             _waveBrush.Dispose();
             _wavePath.Dispose();
