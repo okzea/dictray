@@ -14,6 +14,7 @@ import { createCaptureBridge } from '../src/capture-bridge.mjs'
 import { createDiagnosticsLog } from '../src/diagnostics-log.mjs'
 import { createEarconPlayer } from '../src/earcon-player.mjs'
 import { buildDictationSteps, renderTimingTimeline } from '../src/timing-timeline.mjs'
+import { createWarmupRetry } from '../src/warmup-retry.mjs'
 import {
   CONTROL_ERROR_BUSY,
   CONTROL_ERROR_NOT_READY,
@@ -418,6 +419,20 @@ let controlServer = null
 let activeSubmission = null
 let nextSubmissionId = 0
 let sttWarmupInFlight = null
+const sttWarmupRetry = createWarmupRetry({
+  wanted: () => !isQuitting && Boolean(speech?.config?.enabled),
+  retry: () => {
+    if (sttReadyForDictation || sttWarmupInFlight) {
+      return
+    }
+    // Leave the engine alone while its files are being replaced.
+    if (speechEngineSwapInProgress) {
+      sttWarmupRetry.failed()
+      return
+    }
+    void scheduleSttWarmup({ notifyReady: true }).catch(() => {})
+  }
+})
 let sttReadyForDictation = false
 let sttReadyNotificationAttached = false
 let lastSttBlockedNotificationAt = 0
@@ -5609,6 +5624,7 @@ function scheduleSttWarmup({
 } = {}) {
   if (!sttWarmupInFlight) {
     sttReadyForDictation = false
+    sttWarmupRetry.started()
     const pending = (async () => {
       try {
         if (!speech) {
@@ -5629,6 +5645,11 @@ function scheduleSttWarmup({
       } finally {
         if (sttWarmupInFlight === pending) {
           sttWarmupInFlight = null
+        }
+        if (sttReadyForDictation) {
+          sttWarmupRetry.succeeded()
+        } else {
+          sttWarmupRetry.failed()
         }
       }
     })()
