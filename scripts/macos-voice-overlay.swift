@@ -35,12 +35,17 @@ final class OverlayView: NSView {
   // Waveform: a scrolling history of mic levels drawn as one flat, mirrored
   // white contour. Its right end is live: it follows the mic on every poll, and
   // every sampleInterval its value is committed to the history that scrolls
-  // left. Silence repaints nothing.
+  // left. Silence repaints nothing. One sample per mic level (the capture
+  // reports every 50 ms) at a fine pitch, so speech enters as small steps
+  // rather than wide bumps; 50 x 3 pt keeps the waveform 150 pt wide and
+  // scrolls it at 60 pt/s. The live tip is only 2 pt: a wider flat tip moved as
+  // one block.
   static let pollInterval: TimeInterval = 0.08
   static let listeningPollInterval: TimeInterval = 0.033
-  private static let sampleInterval: TimeInterval = 0.08
-  private static let liveEase: CGFloat = 0.65
-  private static let waveTip: CGFloat = 9
+  private static let sampleInterval: TimeInterval = 0.05
+  // The live tip reaches 85% of a new level on the first poll (two polls at 0.65).
+  private static let liveEase: CGFloat = 0.85
+  private static let waveTip: CGFloat = 2
   // Row layout: horizontal inner padding and the gap before the waveform.
   private static let padX: CGFloat = 24
   private static let textWaveGap: CGFloat = 16
@@ -62,8 +67,8 @@ final class OverlayView: NSView {
     }
     return max(OverlayView.minWidth, width)
   }
-  private static let waveSamples = 30
-  private static let wavePitch: CGFloat = 5
+  private static let waveSamples = 50
+  private static let wavePitch: CGFloat = 3
   private static let waveSilence: CGFloat = 0.08
   private var wave = [CGFloat](repeating: 0, count: OverlayView.waveSamples)
   private var waveHead = 0
