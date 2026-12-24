@@ -1,5 +1,6 @@
 import crypto from 'node:crypto'
 import http from 'node:http'
+import { sanitizeDeviceName } from './device-name.mjs'
 
 // Shared inference: one DicTray device (usually the one with a GPU) runs speech
 // to text for the other devices it is paired with on the LAN.
@@ -165,7 +166,7 @@ export class SharedInferenceServer {
   }
 
   notePeer(deviceName, address) {
-    const name = String(deviceName || '').trim()
+    const name = sanitizeDeviceName(deviceName, '')
     const key = name || String(address || '')
     const previous = this.peers.get(key)
     const now = Date.now()
@@ -227,6 +228,7 @@ export class SharedInferenceServer {
       return
     }
     this.notePeer(meta.deviceName, request.socket?.remoteAddress)
+    const peerName = sanitizeDeviceName(meta.deviceName, 'a paired device')
 
     const abort = new AbortController()
     response.on('close', () => {
@@ -236,7 +238,7 @@ export class SharedInferenceServer {
     })
 
     try {
-      this.logger(`[dictray] Shared inference ${String(meta.action || '?')} request from ${String(meta.deviceName || 'a paired device')} (${request.socket?.remoteAddress || '?'}).`)
+      this.logger(`[dictray] Shared inference ${String(meta.action || '?')} request from ${peerName} (${request.socket?.remoteAddress || '?'}).`)
       if (meta.action === 'health') {
         const health = await Promise.race([
           Promise.resolve(this.health()).catch((error) => ({ ok: false, error: String(error?.message || error) })),
@@ -262,7 +264,7 @@ export class SharedInferenceServer {
             initialPrompt: typeof meta.initialPrompt === 'string' ? meta.initialPrompt : undefined,
             signal: abort.signal
           })
-          this.logger(`[dictray] Shared inference served ${payload.length} bytes for ${String(meta.deviceName || 'a paired device')} in ${Date.now() - started} ms.`)
+          this.logger(`[dictray] Shared inference served ${payload.length} bytes for ${peerName} in ${Date.now() - started} ms.`)
           this.reply(response, 200, {
             ok: true,
             transcript: String(result?.transcript || ''),

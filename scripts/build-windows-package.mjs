@@ -17,6 +17,7 @@ import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { CUDA_PACKAGES } from '../src/gpu-acceleration.mjs'
+import { powershellArgs, powershellEnv } from '../src/script-process.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const rootDir = path.resolve(__dirname, '..')
@@ -175,12 +176,10 @@ async function createArchive(outputDir) {
   log(`Creating ${archivePath}.`)
   // Compress-Archive is present on every supported Windows host, so the build
   // needs no third-party archiver.
-  await run('powershell.exe', [
-    '-NoProfile',
-    '-ExecutionPolicy', 'Bypass',
-    '-Command',
-    `Compress-Archive -Path '${outputDir}' -DestinationPath '${archivePath}' -CompressionLevel Optimal`
-  ])
+  const script = 'Compress-Archive -Path $env:DICTRAY_PACKAGE_DIR -DestinationPath $env:DICTRAY_PACKAGE_ZIP -CompressionLevel Optimal'
+  await run('powershell.exe', powershellArgs(script), {
+    env: powershellEnv({ DICTRAY_PACKAGE_DIR: outputDir, DICTRAY_PACKAGE_ZIP: archivePath })
+  })
 }
 
 async function main() {

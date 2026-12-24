@@ -2,6 +2,7 @@ import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { appleScriptArgs } from './script-process.mjs'
 
 const execFileAsync = promisify(execFile)
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -22,16 +23,8 @@ function compact(value) {
   return String(value || '').replace(/\s+/g, ' ').trim()
 }
 
-function appleScriptString(value) {
-  return `"${String(value || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
-}
-
-async function runAppleScript(lines, timeoutMs = 5000) {
-  const args = []
-  for (const line of Array.isArray(lines) ? lines : [lines]) {
-    args.push('-e', String(line || ''))
-  }
-  const result = await execFileAsync('osascript', args, { timeout: timeoutMs })
+async function runAppleScript(lines, values = [], timeoutMs = 5000) {
+  const result = await execFileAsync('osascript', appleScriptArgs(lines, values), { timeout: timeoutMs })
   return String(result.stdout || '').trim()
 }
 
@@ -120,9 +113,10 @@ async function focusTargetWindow(window = {}) {
 
   const startedAt = performance.now()
   await runAppleScript([
+    'on run argv',
+    'set targetName to item -2 of argv',
+    'set targetTitle to item -1 of argv',
     'tell application "System Events"',
-    `set targetName to ${appleScriptString(processName)}`,
-    `set targetTitle to ${appleScriptString(titleContains)}`,
     'if not (exists application process targetName) then error "Target app is no longer running: " & targetName',
     'set targetProcess to first application process whose name is targetName',
     'set frontmost of targetProcess to true',
@@ -138,8 +132,9 @@ async function focusTargetWindow(window = {}) {
     'else if exists window 1 of targetProcess then',
     'perform action "AXRaise" of window 1 of targetProcess',
     'end if',
-    'end tell'
-  ])
+    'end tell',
+    'end run'
+  ], [processName, titleContains])
   await delay(120)
   return {
     focused: true,
