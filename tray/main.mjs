@@ -347,6 +347,7 @@ let sharedInferenceLastStatus = ''
 let pressEnterAfterInsert = false
 let activePressEnterAfterInsert = false
 let shortcutMode = SHORTCUT_MODE_TOGGLE
+let pauseShortcutInGames = true
 let currentRewriteModel = ''
 let currentRewriteThink = 'off'
 let currentRewriteTemperature = 0.1
@@ -1205,6 +1206,17 @@ function buildDetailedControlMenu(options = {}) {
         }
       }]
     },
+    ...(process.platform === 'win32'
+      ? [{
+          label: 'Pause Shortcut in Games',
+          type: 'checkbox',
+          checked: pauseShortcutInGames,
+          command: {
+            action: 'set_pause_shortcut_in_games',
+            value: !pauseShortcutInGames
+          }
+        }]
+      : []),
     {
       label: 'Submit Shortcut (with Enter)',
       submenu: PROMPT_HOTKEY_PRESETS.map((preset) => ({
@@ -1947,6 +1959,9 @@ async function handleExternalMenuCommand(command = {}) {
       break
     case 'set_shortcut_mode':
       void updateShortcutMode(command?.value)
+      break
+    case 'set_pause_shortcut_in_games':
+      void updatePauseShortcutInGames(command?.value)
       break
     case 'set_rewrite_provider':
       void updateRewriteProvider(command?.value)
@@ -4499,6 +4514,7 @@ async function loadTraySettings() {
     pressEnterAfterInsert = Boolean(parsed?.pressEnterAfterInsert)
   }
   shortcutMode = normalizeShortcutMode(parsed?.shortcutMode)
+  pauseShortcutInGames = parsed?.pauseShortcutInGames !== false
   if (parsed?.promptHotkey !== undefined) {
     promptTrayHotkey = normalizePromptHotkey(parsed?.promptHotkey)
     if (promptTrayHotkey === trayHotkey) {
@@ -4537,6 +4553,7 @@ async function saveTraySettings() {
     sharedInferenceClient: sharedInferenceClientEnabled || undefined,
     pressEnterAfterInsert,
     shortcutMode,
+    pauseShortcutInGames,
     promptHotkey: promptTrayHotkey,
     inputDeviceId: preferredInputDeviceId || undefined,
     callNotes: callNotesSettings()
@@ -5564,6 +5581,16 @@ function rebuildMenu() {
         }
       }]
     },
+    ...(process.platform === 'win32'
+      ? [{
+          label: 'Pause Shortcut in Games',
+          type: 'checkbox',
+          checked: pauseShortcutInGames,
+          click: () => {
+            void updatePauseShortcutInGames(!pauseShortcutInGames)
+          }
+        }]
+      : []),
     {
       label: 'Submit Shortcut (with Enter)',
       submenu: PROMPT_HOTKEY_PRESETS.map((preset) => ({
@@ -6400,6 +6427,14 @@ async function updateShortcutMode(value) {
   rebuildMenu()
   void syncMacosMenuState()
   showNotification(APP_NAME, `Shortcut mode: ${shortcutModeLabel(shortcutMode)}.`)
+}
+
+async function updatePauseShortcutInGames(value) {
+  pauseShortcutInGames = Boolean(value)
+  await saveTraySettings()
+  await registerHotkey()
+  rebuildMenu()
+  showNotification(APP_NAME, `Pause shortcut in games is ${pauseShortcutInGames ? 'enabled' : 'disabled'}.`)
 }
 
 async function updateTrayHotkey(value) {
@@ -7970,7 +8005,7 @@ function startHotkeyBridge() {
   const bridgeArgs = process.platform === 'darwin'
     ? [trayHotkey, promptTrayHotkey, MACOS_OVERLAY_STATE_PATH]
     : process.platform === 'win32'
-      ? [trayHotkey, promptTrayHotkey, WINDOWS_OVERLAY_STATE_PATH]
+      ? [trayHotkey, promptTrayHotkey, WINDOWS_OVERLAY_STATE_PATH, pauseShortcutInGames ? 'pause-in-games' : '']
       : [trayHotkey]
   const bridge = spawn(HOTKEY_BRIDGE, bridgeArgs, {
     stdio: ['ignore', 'pipe', 'pipe'],
