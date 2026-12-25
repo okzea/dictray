@@ -92,13 +92,33 @@ function readBody(request, limit) {
   })
 }
 
+// Languages are a convenience on top of the link: they never fail a health check.
+async function readLanguageChoice(read) {
+  try {
+    return await read()
+  } catch {
+    return null
+  }
+}
+
+function passLanguageChoice(receive, choice) {
+  if (choice && typeof choice === 'object') {
+    Promise.resolve().then(() => receive(choice)).catch(() => {})
+  }
+}
+
 /**
  * Serves this device's speech model to paired devices.
- * transcribe(audioBuffer, contentType, { language, initialPrompt, signal })
+ * transcribe(audioBuffer, contentType, { language, languageHint, initialPrompt, signal })
  * resolves to { transcript, language, usedVadFallback, timingsMs }.
+ *
+ * Both sides swap their languageChoice() ({ languages, changedAt }) with every
+ * health check, and hand the other's to onPeerLanguageChoice.
  */
 export class SharedInferenceServer {
-  constructor({ sharedSecret, transcribe, health = async () => ({ ok: true }), port = SHARED_INFERENCE_DEFAULT_PORT, host = '0.0.0.0', deviceName = '', logger = () => {}, onPeersChanged = () => {} } = {}) {
+  constructor({ sharedSecret, transcribe, health = async () => ({ ok: true }), port = SHARED_INFERENCE_DEFAULT_PORT, host = '0.0.0.0', deviceName = '', logger = () => {}, onPeersChanged = () => {}, languageChoice = async () => null, onPeerLanguageChoice = () => {} } = {}) {
+    this.languageChoice = languageChoice
+    this.onPeerLanguageChoice = onPeerLanguageChoice
     this.key = deriveSharedInferenceKey(sharedSecret)
     this.onPeersChanged = onPeersChanged
     // Paired clients by name, with when they last made an authenticated request.
@@ -250,8 +270,10 @@ export class SharedInferenceServer {
           model: String(health?.model || ''),
           device: String(health?.device || ''),
           busy: this.activeRequests > 0,
+          languageChoice: await readLanguageChoice(this.languageChoice),
           error: String(health?.error || '')
         })
+        passLanguageChoice(this.onPeerLanguageChoice, meta.languageChoice)
         return
       }
 
@@ -261,6 +283,7 @@ export class SharedInferenceServer {
           const started = Date.now()
           const result = await this.transcribe(payload, String(meta.contentType || 'audio/wav'), {
             language: typeof meta.language === 'string' ? meta.language : undefined,
+            languageHint: typeof meta.languageHint === 'string' ? meta.languageHint : undefined,
             initialPrompt: typeof meta.initialPrompt === 'string' ? meta.initialPrompt : undefined,
             signal: abort.signal
           })
@@ -296,7 +319,9 @@ export class SharedInferenceServer {
  * can do. A replayed or spoofed presence therefore never receives audio.
  */
 export class SharedInferenceClient {
-  constructor({ sharedSecret, deviceName = '', hostStaleMs = 20000, logger = () => {} } = {}) {
+  constructor({ sharedSecret, deviceName = '', hostStaleMs = 20000, logger = () => {}, languageChoice = async () => null, onPeerLanguageChoice = () => {} } = {}) {
+    this.languageChoice = languageChoice
+    this.onPeerLanguageChoice = onPeerLanguageChoice
     this.key = deriveSharedInferenceKey(sharedSecret)
     this.deviceName = String(deviceName || '').trim()
     this.hostStaleMs = hostStaleMs
@@ -332,7 +357,7 @@ export class SharedInferenceClient {
     }
     this.beating = true
     try {
-      await this.requestOnce({ action: 'health' }, Buffer.alloc(0), { timeoutMs: 3000 }, host)
+      await this.checkHost(host)
     } catch (error) {
       if (this.host === host) {
         this.host = null
@@ -389,9 +414,17 @@ export class SharedInferenceClient {
     return candidate.verifying
   }
 
+  async checkHost(host) {
+    const languageChoice = await readLanguageChoice(this.languageChoice)
+    const reply = await this.requestOnce({ action: 'health', languageChoice }, Buffer.alloc(0), { timeoutMs: 3000 }, host)
+    // A busy host may answer without naming its model.
+    host.model = String(reply.model || '') || host.model || ''
+    passLanguageChoice(this.onPeerLanguageChoice, reply.languageChoice)
+  }
+
   async verify(candidate) {
     try {
-      await this.requestOnce({ action: 'health' }, Buffer.alloc(0), { timeoutMs: 3000 }, candidate)
+      await this.checkHost(candidate)
       return true
     } catch (error) {
       this.logger(`[dictray] Ignoring shared inference host at ${candidate.address}:${candidate.port}: ${error?.message || error}`)
@@ -478,12 +511,13 @@ export class SharedInferenceClient {
     return this.request({ action: 'health' }, Buffer.alloc(0), { timeoutMs: 3000, ...options })
   }
 
-  async transcribe(audioBuffer, contentType, { language, initialPrompt, signal, timeoutMs = 120000 } = {}) {
+  async transcribe(audioBuffer, contentType, { language, languageHint, initialPrompt, signal, timeoutMs = 120000 } = {}) {
     const started = performance.now()
     const reply = await this.request({
       action: 'transcribe',
       contentType: String(contentType || 'audio/wav'),
       language: language === undefined ? undefined : String(language),
+      languageHint: languageHint ? String(languageHint) : undefined,
       initialPrompt: initialPrompt === undefined ? undefined : String(initialPrompt)
     }, Buffer.from(audioBuffer), { timeoutMs, signal })
     return {

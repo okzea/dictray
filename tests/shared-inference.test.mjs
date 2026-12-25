@@ -53,9 +53,10 @@ test('a paired client transcribes on the host with its own language and prompt',
     const client = await clientFor(port)
     const health = await client.health()
     assert.equal(health.model, 'large-v3')
-    const result = await client.transcribe(Buffer.alloc(3200, 7), 'audio/wav', { language: 'fr', initialPrompt: 'DicTray' })
+    const result = await client.transcribe(Buffer.alloc(3200, 7), 'audio/wav', { language: 'en,fr', languageHint: 'fr', initialPrompt: 'DicTray' })
     assert.equal(result.transcript, 'heard 3200 bytes')
-    assert.equal(result.language, 'fr')
+    assert.equal(calls[0].options.language, 'en,fr')
+    assert.equal(calls[0].options.languageHint, 'fr')
     assert.equal(calls[0].options.initialPrompt, 'DicTray')
     assert.equal(calls[0].audio.length, 3200)
   } finally {
@@ -230,5 +231,42 @@ test('the heartbeat drops a host that stopped answering', async () => {
   } finally {
     client.dispose()
     await server.dispose().catch(() => null)
+  }
+})
+
+test('both devices swap their language choice with each health check', async () => {
+  const heard = { host: [], client: [] }
+  const { server, port } = await startServer({
+    languageChoice: async () => ({ languages: ['en'], changedAt: 5 }),
+    onPeerLanguageChoice: (choice) => heard.host.push(choice)
+  })
+  let own = { languages: ['en', 'fr'], changedAt: 9 }
+  const client = await clientFor(port, SECRET, {
+    languageChoice: async () => own,
+    onPeerLanguageChoice: (choice) => heard.client.push(choice)
+  })
+  try {
+    assert.equal(client.currentHost().model, 'large-v3')
+    own = { languages: ['fr'], changedAt: 12 }
+    await client.beat()
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(heard.host, [{ languages: ['en', 'fr'], changedAt: 9 }, { languages: ['fr'], changedAt: 12 }])
+    assert.deepEqual(heard.client, [{ languages: ['en'], changedAt: 5 }, { languages: ['en'], changedAt: 5 }])
+  } finally {
+    client.dispose()
+    await server.dispose()
+  }
+})
+
+test('a failing language choice never costs the link', async () => {
+  const fail = () => { throw new Error('broken') }
+  const { server, port } = await startServer({ languageChoice: fail, onPeerLanguageChoice: fail })
+  const client = await clientFor(port, SECRET, { languageChoice: async () => ({ languages: ['fr'], changedAt: 1 }), onPeerLanguageChoice: fail })
+  try {
+    await client.beat()
+    assert.ok(client.currentHost())
+  } finally {
+    client.dispose()
+    await server.dispose()
   }
 })

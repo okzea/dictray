@@ -93,6 +93,46 @@ export function normalizeSttLanguages(value) {
   return sttLanguageOptionCodes().filter((code) => requested.has(code))
 }
 
+// Whether a runtime model can only write English, whatever language is asked.
+export function sttModelIsEnglishOnly(model) {
+  return /\.en$|(^|[/-])distil-/i.test(String(model || '').trim())
+}
+
+// Languages chosen before choices were dated: older than any dated choice.
+const UNDATED_LANGUAGE_CHOICE = 2
+// Asked and not answered: anyone's actual choice is worth more.
+export const DECLINED_LANGUAGE_CHOICE = 1
+
+// The languages in stored preferences and when they were chosen, 0 for never.
+// English alone without a date was the default, not a choice.
+export function sttLanguageChoice(stored) {
+  const languages = normalizeSttLanguages(stored?.sttLanguages)
+  const dated = Number(stored?.sttLanguagesChangedAt)
+  if (languages.length && Number.isFinite(dated) && dated > 0) {
+    return { languages, changedAt: dated }
+  }
+  return { languages, changedAt: sttLanguagesAreEnglishOnly(languages) ? 0 : UNDATED_LANGUAGE_CHOICE }
+}
+
+// When languages saved now were chosen. Always later than the previous choice,
+// even if this device's clock runs behind the one that made it.
+export function sttLanguagesChangedAt(previous, languages, now = Date.now()) {
+  const choice = sttLanguageChoice(previous)
+  const same = normalizeSttLanguages(languages).join() === choice.languages.join()
+  return same && choice.changedAt > UNDATED_LANGUAGE_CHOICE
+    ? choice.changedAt
+    : Math.max(now, choice.changedAt + 1)
+}
+
+// A paired device's choice when it is the more recent one, else null.
+export function newerLanguageChoice(own, peer) {
+  const languages = normalizeSttLanguages(peer?.languages)
+  const changedAt = Number(peer?.changedAt)
+  return languages.length && Number.isFinite(changedAt) && changedAt > own.changedAt
+    ? { languages, changedAt }
+    : null
+}
+
 export function sttLanguagesAreEnglishOnly(languages) {
   const normalized = normalizeSttLanguages(languages)
   return !normalized.length || (normalized.length === 1 && normalized[0] === STT_LANGUAGE_EN)

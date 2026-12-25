@@ -2,15 +2,19 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import {
+  CALL_NEVER_HEARD_WARNING_MS,
+  CALL_WENT_QUIET_WARNING_MS,
   buildCallTranscript,
   createCallRecorder,
+  describeCallTracks,
   dropEchoedEntries,
   formatCallClock,
+  joinCallAudio,
   micRecorderArgs,
   normalizeCallSegmentSeconds,
   segmentIndexFromPath,
@@ -197,6 +201,10 @@ test('a call records both tracks, skips silence and writes the transcript', asyn
     assert.ok(saved.every((entry) => entry.text.startsWith('line ')))
     // Transcribed and skipped segments are deleted once handled.
     assert.equal(existsSync(path.join(dir, 'me-000001.wav')), false)
+    const { peakRms, ...me } = result.trackStats.me
+    assert.deepEqual(me, { segments: 2, quiet: 1, empty: 0, lines: 1 })
+    assert.ok(peakRms > 0.2)
+    assert.equal(result.trackStats.them.lines, 2)
     assert.equal(existsSync(path.join(dir, 'them-000001.wav')), false)
   })
 })
@@ -267,4 +275,179 @@ test('segment length from the settings stays within bounds', () => {
   assert.equal(normalizeCallSegmentSeconds(2), 5)
   assert.equal(normalizeCallSegmentSeconds(12.4), 12)
   assert.equal(normalizeCallSegmentSeconds(900), 120)
+})
+
+const until = async (check) => {
+  for (let i = 0; i < 200 && !check(); i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  assert.ok(check(), 'condition not reached')
+}
+
+test('a side with no speech is reported, and cleared once heard', async () => {
+  await withSessionDir(async (dir) => {
+    const children = {}
+    let clock = 1000
+    const recorder = createCallRecorder({
+      sessionDir: dir,
+      systemAudioHelper: 'tap-helper',
+      now: () => clock,
+      silenceCheckIntervalMs: 5,
+      transcribe: async () => ({ transcript: 'hello' }),
+      spawn: (command) => (children[command === 'ffmpeg' ? 'me' : 'them'] = fakeProcess(async (child) => {
+        if (child === children.them) {
+          child.stdout.write(`${JSON.stringify({ type: 'stopped', callbacks: 3, peakRms: 0, silent: true, seconds: 9 })}\n`)
+        }
+      }))
+    })
+    const speak = async (index) => {
+      const name = `me-00000${index}.wav`
+      await writeFile(path.join(dir, name), LOUD)
+      children.me.stdout.write(`${name}\n`)
+      await until(() => recorder.snapshot().trackStats.me.lines === index + 1)
+    }
+
+    recorder.start()
+    await speak(0)
+    clock += CALL_NEVER_HEARD_WARNING_MS - 1
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    assert.deepEqual(recorder.snapshot().silentTracks, [])
+
+    // Them was never heard. Me was, so its silence is allowed to last longer.
+    clock += 1
+    await until(() => recorder.snapshot().silentTracks.length)
+    assert.deepEqual(recorder.snapshot().silentTracks, ['them'])
+    clock += CALL_WENT_QUIET_WARNING_MS
+    await until(() => recorder.snapshot().silentTracks.length === 2)
+
+    await speak(1)
+    assert.deepEqual(recorder.snapshot().silentTracks, ['them'])
+    const result = await recorder.stop()
+    assert.deepEqual(result.systemAudio, { callbacks: 3, peakRms: 0, silent: true, seconds: 9 })
+  })
+})
+
+test('audio waiting to be transcribed is not reported as silence', async () => {
+  await withSessionDir(async (dir) => {
+    const children = {}
+    let clock = 1000
+    let release
+    const recorder = createCallRecorder({
+      sessionDir: dir,
+      systemAudioHelper: 'tap-helper',
+      now: () => clock,
+      silenceCheckIntervalMs: 5,
+      transcribe: () => new Promise((resolve) => { release = () => resolve({ transcript: '' }) }),
+      spawn: (command) => (children[command === 'ffmpeg' ? 'me' : 'them'] = fakeProcess(async () => {}))
+    })
+    recorder.start()
+    await writeFile(path.join(dir, 'me-000000.wav'), LOUD)
+    children.me.stdout.write('me-000000.wav\n')
+    await until(() => release)
+    clock += CALL_WENT_QUIET_WARNING_MS
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    assert.deepEqual(recorder.snapshot().silentTracks, [])
+
+    // It held no speech after all.
+    release()
+    await until(() => recorder.snapshot().silentTracks.length === 2)
+    const result = await recorder.stop()
+    assert.equal(result.trackStats.me.empty, 1)
+  })
+})
+
+test('silent sides are named for messages', () => {
+  assert.equal(describeCallTracks(['them']), 'the other side')
+  assert.equal(describeCallTracks(['me', 'them']), 'your mic or the other side')
+})
+
+// Stands in for ffmpeg: writes the joined file, or fails.
+function fakeJoiner({ failOn = '' } = {}) {
+  const lists = []
+  const spawn = (_command, args) => {
+    const child = new EventEmitter()
+    child.stderr = new PassThrough()
+    const listPath = args[args.indexOf('-i') + 1]
+    void (async () => {
+      lists.push(await readFile(listPath, 'utf8'))
+      if (failOn && path.basename(listPath).startsWith(failOn)) {
+        child.emit('close', 1)
+        return
+      }
+      await writeFile(args.at(-1), 'joined')
+      child.emit('close', 0)
+    })()
+    return child
+  }
+  return { lists, spawn }
+}
+
+test('kept audio is joined per track, in order, and its segments deleted', async () => {
+  await withSessionDir(async (dir) => {
+    for (const name of ['me-000001.wav', 'me-000000.wav', 'them-000000.wav', 'transcript.md']) {
+      await writeFile(path.join(dir, name), LOUD)
+    }
+    const { lists, spawn } = fakeJoiner()
+    const files = await joinCallAudio({ sessionDir: dir, spawn })
+    assert.deepEqual(files.map((file) => path.basename(file)), ['me.m4a', 'them.m4a'])
+    assert.equal(lists[0], "file 'me-000000.wav'\nfile 'me-000001.wav'\n")
+    assert.deepEqual((await readdir(dir)).sort(), ['me.m4a', 'them.m4a', 'transcript.md'])
+  })
+})
+
+test('segments survive when joining them fails', async () => {
+  await withSessionDir(async (dir) => {
+    await writeFile(path.join(dir, 'me-000000.wav'), LOUD)
+    const { spawn } = fakeJoiner({ failOn: 'me' })
+    await assert.rejects(joinCallAudio({ sessionDir: dir, spawn }), /code 1/)
+    assert.deepEqual(await readdir(dir), ['me-000000.wav'])
+  })
+})
+
+test('keepAudio leaves transcribed segments on disk', async () => {
+  await withSessionDir(async (dir) => {
+    const children = {}
+    const recorder = createCallRecorder({
+      sessionDir: dir,
+      systemAudioHelper: 'tap-helper',
+      keepAudio: true,
+      transcribe: async () => ({ transcript: 'hello' }),
+      spawn: (command) => (children[command === 'ffmpeg' ? 'me' : 'them'] = fakeProcess(async () => {}))
+    })
+    recorder.start()
+    await writeFile(path.join(dir, 'me-000000.wav'), LOUD)
+    children.me.stdout.write('me-000000.wav\n')
+    await recorder.stop()
+    assert.ok(existsSync(path.join(dir, 'me-000000.wav')))
+  })
+})
+
+test('each segment is transcribed with the language of the line before it', async () => {
+  await withSessionDir(async (dir) => {
+    const children = {}
+    const hints = []
+    const replies = [
+      { transcript: 'bonjour', language: 'fr' },
+      // Nothing was said: its language means nothing.
+      { transcript: '', language: 'en' },
+      { transcript: 'hello', language: 'en' },
+      { transcript: 'bye', language: 'en' }
+    ]
+    const recorder = createCallRecorder({
+      sessionDir: dir,
+      systemAudioHelper: 'tap-helper',
+      transcribe: async (_audio, _type, { languageHint }) => {
+        hints.push(languageHint)
+        return replies[hints.length - 1]
+      },
+      spawn: (command) => (children[command === 'ffmpeg' ? 'me' : 'them'] = fakeProcess(async () => {}))
+    })
+    recorder.start()
+    for (let i = 0; i < replies.length; i += 1) {
+      await writeFile(path.join(dir, `me-00000${i}.wav`), LOUD)
+      children.me.stdout.write(`me-00000${i}.wav\n`)
+    }
+    await recorder.stop()
+    assert.deepEqual(hints, ['', 'fr', 'fr', 'en'])
+  })
 })

@@ -7,9 +7,10 @@ import { fileURLToPath } from 'node:url'
 import os from 'node:os'
 import { isLinuxHeadlessHost, isWindowsHeadlessHost, loadHostRuntime, macosConfigHome } from '../src/host-runtime.mjs'
 import { loadConfig, normalizeRewriteProviderId } from '../src/config.mjs'
-import { CALL_LIVE_SEGMENT_SECONDS, CALL_SEGMENT_SECONDS, createCallRecorder, formatCallClock, normalizeCallSegmentSeconds } from '../src/call-recorder.mjs'
+import { CALL_LIVE_SEGMENT_SECONDS, CALL_SEGMENT_SECONDS, createCallRecorder, describeCallTracks, formatCallClock, joinCallAudio, normalizeCallSegmentSeconds } from '../src/call-recorder.mjs'
 import { createCallPluginHost, findCardSource, normalizeCallPlugins, sourceFileAction, stripLineSuffix } from '../src/call-plugins.mjs'
 import { buildCallNotesHookPayload, normalizeCallNotesHookCommand, runCallNotesHook } from '../src/call-notes-hook.mjs'
+import { askSpokenLanguages } from '../src/language-prompt.mjs'
 import { createCaptureBridge } from '../src/capture-bridge.mjs'
 import { createDiagnosticsLog } from '../src/diagnostics-log.mjs'
 import { createEarconPlayer } from '../src/earcon-player.mjs'
@@ -68,7 +69,13 @@ import {
   STT_MODEL_TINY,
   normalizeSpeechEffort,
   normalizeSttDevicePreference,
+  DECLINED_LANGUAGE_CHOICE,
+  newerLanguageChoice,
   normalizeSttLanguages,
+  sttLanguageChoice,
+  sttLanguagesAreEnglishOnly,
+  sttLanguagesChangedAt,
+  sttModelIsEnglishOnly,
   normalizeSttModelPreference,
   onboardingSttModelPreference,
   speechEffortForModel,
@@ -341,6 +348,9 @@ let sharedInferenceHostEnabled = false
 let sharedInferenceClientEnabled = false
 let sharedInferenceServer = null
 let sharedInferenceClient = null
+// A paired device's language choice that could not be applied here, not retried.
+let refusedLanguageChoiceAt = 0
+let adoptingLanguageChoice = false
 let sharedInferencePresenceTimer = null
 let sharedInferenceStatusTimer = null
 let sharedInferenceLastStatus = ''
@@ -384,6 +394,8 @@ let callNotesAfterSave = null
 let callNotesPlugins = []
 // Segment length set by hand; 0 uses the default (shorter with plugins).
 let callNotesSegmentSeconds = 0
+// Keeps each call's audio next to its transcript. Off unless chosen.
+let callNotesKeepAudio = false
 // Plugins of the call being recorded, and the host whose cards the panel shows
 // (it outlives the call so the last cards stay readable).
 let callPluginHost = null
@@ -952,6 +964,7 @@ function buildDetailedControlMenu(options = {}) {
   const sttLanguageMenu = sttPreferences.supported
     ? [
         { label: sttLanguagesLabel(sttPreferences.selectedLanguages), enabled: false },
+        { label: 'Tick every language you speak', enabled: false },
         { type: 'separator' },
         ...sttPreferences.languageOptions.map((code) => {
           const enabled = sttPreferences.selectedLanguages.includes(code)
@@ -1121,7 +1134,7 @@ function buildDetailedControlMenu(options = {}) {
       submenu: sttModelMenu
     },
     {
-      label: 'Speech to Text Language',
+      label: 'Languages You Speak',
       submenu: sttLanguageMenu
     },
     {
@@ -1536,7 +1549,11 @@ function callNotesMenuItems() {
   const phase = callNotesState.phase
   if (phase === 'recording') {
     const failed = (callNotesState.failedTracks || []).map((track) => (track === 'me' ? 'mic' : 'system audio'))
-    const warning = failed.length ? `, ${failed.join(' and ')} not recording` : ''
+    const silent = callNotesState.silentTracks || []
+    const warning = [
+      failed.length ? `, ${failed.join(' and ')} not recording` : '',
+      silent.length ? `, nothing heard from ${describeCallTracks(silent)}` : ''
+    ].join('')
     return [{
       label: `Stop Call Notes (${callNotesElapsedLabel()}${warning})`,
       command: { action: 'toggle_call_notes' }
@@ -1549,10 +1566,50 @@ function callNotesMenuItems() {
       enabled: false
     }]
   }
-  return [{
-    label: 'Start Call Notes',
-    command: { action: 'toggle_call_notes' }
-  }]
+  return [
+    {
+      label: 'Start Call Notes',
+      command: { action: 'toggle_call_notes' }
+    },
+    {
+      label: 'Call Notes Options',
+      submenu: [
+        {
+          label: 'Open Call Notes Folder',
+          command: { action: 'open_call_notes_folder' }
+        },
+        {
+          label: 'Keep Call Audio',
+          type: 'checkbox',
+          checked: callNotesKeepAudio,
+          command: { action: 'set_call_notes_keep_audio', value: !callNotesKeepAudio }
+        }
+      ]
+    }
+  ]
+}
+
+function callNotesDir() {
+  return path.join(stateDir || path.join(os.tmpdir(), 'dictray'), 'calls')
+}
+
+async function openCallNotesFolder() {
+  const dir = callNotesDir()
+  try {
+    await mkdir(dir, { recursive: true })
+    await shell.openPath?.(dir)
+  } catch (error) {
+    showNotification(APP_NAME, `The call notes folder could not be opened: ${compactText(error?.message || String(error), 120)}`)
+  }
+}
+
+async function setCallNotesKeepAudio(value) {
+  callNotesKeepAudio = Boolean(value)
+  await saveTraySettings()
+  refreshCallNotesMenu()
+  showNotification(APP_NAME, callNotesKeepAudio
+    ? 'The audio of your next calls will be kept with their notes.'
+    : 'Call audio will be deleted once transcribed.')
 }
 
 function refreshCallNotesMenu() {
@@ -1573,11 +1630,15 @@ async function toggleCallNotes() {
   }
 }
 
+function callFfmpegBin() {
+  return String(process.env.DICTATION_TRAY_CAPTURE_FFMPEG_BIN || runtimeConfig?.stt?.local?.ffmpegBin || 'ffmpeg').trim() || 'ffmpeg'
+}
+
 async function startCallNotes() {
   if (!callNotesAvailable() || callRecorder) {
     return
   }
-  const sessionDir = path.join(stateDir || path.join(os.tmpdir(), 'dictray'), 'calls', callSessionDirName())
+  const sessionDir = path.join(callNotesDir(), callSessionDirName())
   // Plugins follow the call live, so lines must come sooner than every 30 s.
   const segmentSeconds = callNotesSegmentSeconds ||
     (callNotesPlugins.length ? CALL_LIVE_SEGMENT_SECONDS : CALL_SEGMENT_SECONDS)
@@ -1588,17 +1649,23 @@ async function startCallNotes() {
       segmentSeconds,
       onEntry: (entry) => pluginHost?.sendLine(entry),
       sessionDir,
-      ffmpegBin: String(process.env.DICTATION_TRAY_CAPTURE_FFMPEG_BIN || runtimeConfig?.stt?.local?.ffmpegBin || 'ffmpeg').trim() || 'ffmpeg',
+      keepAudio: callNotesKeepAudio,
+      ffmpegBin: callFfmpegBin(),
       systemAudioHelper: MACOS_SYSTEM_AUDIO_HELPER,
       micDeviceId: preferredInputDeviceId,
-      transcribe: (audio, contentType) => transcribeDictationAudio(audio, contentType),
+      transcribe: (audio, contentType, options) => transcribeDictationAudio(audio, contentType, options),
       onChange: (state) => {
         if (state.errors.length > (callNotesState.errors?.length || 0)) {
           console.error(`[dictray] Call notes: ${state.errors.at(-1)}`)
         }
         const newlyFailed = state.failedTracks.length > (callNotesState.failedTracks?.length || 0)
+        const newlySilent = state.silentTracks.filter((track) => !callNotesState.silentTracks?.includes(track))
         callNotesState = state
         refreshCallNotesMenu()
+        if (newlySilent.length && state.phase === 'recording') {
+          showNotification(APP_NAME, `Nothing heard from ${describeCallTracks(newlySilent)} for a while. Is the call on this Mac, with the right mic selected?`)
+          void appendDiagnosticsLog('call-notes-silent', { tracks: newlySilent, trackStats: state.trackStats })
+        }
         if (newlyFailed && state.phase === 'recording') {
           handleCallRecorderFailure(state)
         }
@@ -1647,6 +1714,7 @@ async function finishCallNotes() {
   if (!recorder) {
     return null
   }
+  const callAudioKept = recorder.keepAudio
   try {
     const result = await recorder.stop()
     endCallPlugins(result)
@@ -1654,10 +1722,17 @@ async function finishCallNotes() {
     void appendDiagnosticsLog('call-notes-saved', {
       transcriptPath: result.transcriptPath,
       entries: result.entries.length,
-      errors: result.errors.length
+      errors: result.errors.length,
+      trackStats: result.trackStats,
+      systemAudio: result.systemAudio
     })
+    if (callAudioKept) {
+      void saveCallAudio(path.dirname(result.transcriptPath))
+    }
     const issues = result.errors.length ? ` ${result.errors.length} problem(s); failed segments were kept on disk.` : ''
-    showNotification(APP_NAME, `Call notes saved and copied to the clipboard.${issues}`)
+    const unheard = Object.keys(result.trackStats).filter((track) => !result.trackStats[track].lines)
+    const missing = unheard.length ? ` No speech was picked up from ${describeCallTracks(unheard)}.` : ''
+    showNotification(APP_NAME, `Call notes saved and copied to the clipboard.${missing}${issues}`)
     if (!isQuitting) {
       if (callNotesAfterSave) {
         void runCallNotesAfterSave(result)
@@ -1675,6 +1750,19 @@ async function finishCallNotes() {
     callRecorder = null
     callNotesState = { phase: 'idle' }
     refreshCallNotesMenu()
+  }
+}
+
+// Runs in the background: the transcript is already saved, and the segments
+// stay on disk if joining them fails.
+async function saveCallAudio(sessionDir) {
+  try {
+    const files = await joinCallAudio({ sessionDir, ffmpegBin: callFfmpegBin() })
+    void appendDiagnosticsLog('call-audio-saved', { files })
+  } catch (error) {
+    console.error('[dictray] Call audio could not be joined:', error?.message || error)
+    void appendDiagnosticsLog('call-audio-failed', { sessionDir, error: String(error?.message || error) })
+    showNotification(APP_NAME, 'The call audio could not be joined; its parts were kept in the call folder.')
   }
 }
 
@@ -2039,6 +2127,12 @@ async function handleExternalMenuCommand(command = {}) {
       break
     case 'toggle_call_notes':
       void toggleCallNotes()
+      break
+    case 'open_call_notes_folder':
+      void openCallNotesFolder()
+      break
+    case 'set_call_notes_keep_audio':
+      void setCallNotesKeepAudio(command?.value)
       break
     case 'quit_app':
       app.quit()
@@ -2829,7 +2923,7 @@ async function setSttLanguageEnabled(code, enabled) {
   const current = normalizeSttLanguages(sttPreferences.selectedLanguages)
   const next = normalizeSttLanguages(enabled ? [...current, language] : current.filter((item) => item !== language))
   if (!next.length) {
-    showNotification(APP_NAME, 'Keep at least one dictation language enabled.')
+    showNotification(APP_NAME, 'Keep at least one language you speak.')
     rebuildMenu()
     return
   }
@@ -4426,6 +4520,7 @@ async function readSharedSpeechPreferences() {
     sttDevice: normalizeSttDevicePreference(parsed?.sttDevice),
     sttModel: normalizeSttModelPreference(parsed?.sttModel),
     sttLanguages: normalizeSttLanguages(parsed?.sttLanguages),
+    sttLanguagesChangedAt: sttLanguageChoice(parsed).changedAt,
     sttPromptTemplate: normalizeSttPromptTemplate(parsed?.sttPromptTemplate, defaultSttPromptTemplate()),
     sttPromptContext: normalizeSttPromptContext(parsed?.sttPromptContext)
   }
@@ -4437,6 +4532,9 @@ async function writeSharedSpeechPreferences(input = {}) {
     sttDevice: normalizeSttDevicePreference(input?.sttDevice ?? previous?.sttDevice),
     sttModel: normalizeSttModelPreference(input?.sttModel ?? previous?.sttModel),
     sttLanguages: normalizeSttLanguages(input?.sttLanguages ?? previous?.sttLanguages),
+    sttLanguagesChangedAt: input?.sttLanguages
+      ? input.sttLanguagesChangedAt || sttLanguagesChangedAt(previous, input.sttLanguages)
+      : previous?.sttLanguagesChangedAt,
     sttPromptTemplate: normalizeSttPromptTemplate(input?.sttPromptTemplate ?? previous?.sttPromptTemplate, defaultSttPromptTemplate()),
     sttPromptContext: normalizeSttPromptContext(input?.sttPromptContext ?? previous?.sttPromptContext)
   }
@@ -4525,6 +4623,7 @@ async function loadTraySettings() {
   callNotesAfterSave = normalizeCallNotesHookCommand(parsed?.callNotes?.afterSave)
   callNotesPlugins = normalizeCallPlugins(parsed?.callNotes?.plugins)
   callNotesSegmentSeconds = normalizeCallSegmentSeconds(parsed?.callNotes?.segmentSeconds)
+  callNotesKeepAudio = parsed?.callNotes?.keepAudio === true
 }
 
 function callNotesSettings() {
@@ -4537,6 +4636,9 @@ function callNotesSettings() {
   }
   if (callNotesSegmentSeconds) {
     settings.segmentSeconds = callNotesSegmentSeconds
+  }
+  if (callNotesKeepAudio) {
+    settings.keepAudio = true
   }
   return Object.keys(settings).length ? settings : undefined
 }
@@ -4786,6 +4888,36 @@ async function openOnboardingWindow({ markSeen = false } = {}) {
     console.error('[dictray] Failed to open native Linux onboarding window:', error?.message || error)
     showNotification(APP_NAME, compactText(error?.message || error || 'Failed to open Quick Start.', 180))
     return null
+  }
+}
+
+// Asked once, on installs whose Quick Start came before it asked for
+// languages. The answer is stored either way, so it never comes back.
+async function maybeAskSpokenLanguages() {
+  if (process.platform !== 'darwin' || !onboardingState.completedAt || !sttPreferences.supported) {
+    return
+  }
+  const unanswered = async () => !(await readSharedSpeechPreferences()).sttLanguagesChangedAt
+  try {
+    if (!await unanswered()) {
+      return
+    }
+    const picked = await askSpokenLanguages({ options: STT_LANGUAGE_OPTIONS, fallback: STT_LANGUAGE_EN })
+    // The menu or a paired device may have answered while the dialog was open.
+    if (!picked.length && !await unanswered()) {
+      return
+    }
+    const current = normalizeSttLanguages(sttPreferences.selectedLanguages)
+    if (!picked.length) {
+      await writeSharedSpeechPreferences({ sttLanguages: current, sttLanguagesChangedAt: DECLINED_LANGUAGE_CHOICE })
+    } else if (picked.join(',') !== current.join(',')) {
+      await updateSttPreferences({ sttLanguages: picked })
+    } else {
+      await writeSharedSpeechPreferences({ sttLanguages: picked })
+      void sharedInferenceClient?.beat?.()
+    }
+  } catch (error) {
+    console.error('[dictray] Could not ask for languages:', error?.message || error)
   }
 }
 
@@ -5426,6 +5558,7 @@ function rebuildMenu() {
   const sttLanguageMenu = sttPreferences.supported
     ? [
         { label: sttLanguagesLabel(sttPreferences.selectedLanguages), enabled: false },
+        { label: 'Tick every language you speak', enabled: false },
         { type: 'separator' },
         ...sttPreferences.languageOptions.map((code) => ({
           label: sttLanguageLabel(code),
@@ -5511,7 +5644,7 @@ function rebuildMenu() {
       submenu: sttModelMenu
     },
     {
-      label: 'Speech to Text Language',
+      label: 'Languages You Speak',
       submenu: sttLanguageMenu
     },
     {
@@ -6622,8 +6755,14 @@ async function updateSttPreferences(input = {}) {
     await writeSharedSpeechPreferences({
       sttDevice: nextSelectedDevice,
       sttModel: nextSelectedModel,
-      sttLanguages: nextSelectedLanguages
+      // Only a language change counts as choosing them.
+      sttLanguages: languagesRequested ? nextSelectedLanguages : undefined,
+      sttLanguagesChangedAt: input?.sttLanguagesChangedAt
     })
+    if (languagesRequested) {
+      // Tells the paired host now; a client hears at its next check.
+      void sharedInferenceClient?.beat?.()
+    }
     sttReadyForDictation = false
     await waitForPendingSttWarmup().catch(() => null)
     const warmResult = await scheduleSttWarmup({
@@ -8615,7 +8754,9 @@ async function restartSharedInferenceNow() {
       transcribe: (audio, contentType, options) => speech.transcribeAudioBuffer(audio, contentType, options),
       health: () => speech.checkSttHealth(),
       logger: (message) => console.log(message),
-      onPeersChanged: () => refreshSharedInferenceStatus()
+      onPeersChanged: () => refreshSharedInferenceStatus(),
+      languageChoice: ownLanguageChoice,
+      onPeerLanguageChoice: adoptPeerLanguageChoice
     })
     try {
       const port = await server.start()
@@ -8635,6 +8776,8 @@ async function restartSharedInferenceNow() {
       sharedSecret,
       deviceName: nearbyDucking?.config?.deviceName || deviceName,
       hostStaleMs: SHARED_INFERENCE_PRESENCE_INTERVAL_MS * 4,
+      languageChoice: ownLanguageChoice,
+      onPeerLanguageChoice: adoptPeerLanguageChoice,
       logger: (message) => {
         console.log(message)
         refreshSharedInferenceStatus()
@@ -8648,6 +8791,47 @@ async function restartSharedInferenceNow() {
     sharedInferenceStatusTimer.unref?.()
   }
   refreshSharedInferenceStatus()
+}
+
+async function ownLanguageChoice() {
+  return sttLanguageChoice(await readSharedSpeechPreferences())
+}
+
+// Paired devices sharing a speech model speak the same languages: the latest
+// choice made on either applies to both, so the host loads a model that knows
+// them.
+async function adoptPeerLanguageChoice(peerChoice) {
+  if (adoptingLanguageChoice || !speech?.supportsRuntimePreferences?.()) {
+    return
+  }
+  adoptingLanguageChoice = true
+  try {
+    const own = await ownLanguageChoice()
+    const choice = newerLanguageChoice(own, peerChoice)
+    if (!choice || choice.changedAt === refusedLanguageChoiceAt) {
+      return
+    }
+    const stamp = { sttLanguages: choice.languages, sttLanguagesChangedAt: choice.changedAt }
+    if (choice.languages.join() === own.languages.join()) {
+      await writeSharedSpeechPreferences(stamp)
+      return
+    }
+    console.log(`[dictray] Using the languages chosen on a paired device: ${choice.languages.join(', ')}.`)
+    await updateSttPreferences(stamp)
+    if ((await ownLanguageChoice()).changedAt !== choice.changedAt) {
+      refusedLanguageChoiceAt = choice.changedAt
+    }
+  } finally {
+    adoptingLanguageChoice = false
+  }
+}
+
+// The paired host doing the transcription, unless its model could not write
+// the languages spoken here: an older DicTray, or one still switching models.
+function usableInferenceHost() {
+  const host = sharedInferenceClient?.currentHost?.()
+  const needsMultilingual = !sttLanguagesAreEnglishOnly(sttPreferences.selectedLanguages)
+  return host && !(needsMultilingual && sttModelIsEnglishOnly(host.model)) ? host : null
 }
 
 async function handleNearbyPresence(event = {}) {
@@ -8677,7 +8861,7 @@ const liveTranscription = createLiveTranscription({
   enabled: () => Boolean(speech)
     && runtimeConfig?.stt?.provider === 'local'
     && runtimeConfig.stt.local?.liveTranscription !== false
-    && !sharedInferenceClient?.isAvailable?.(),
+    && !usableInferenceHost(),
   send: (liveId, offset, audio) => speech.sendLiveAudio(liveId, offset, audio),
   cancel: (liveId) => speech.cancelLiveAudio(liveId),
   logger: (message) => console.log(`[dictray] ${message}`)
@@ -8687,11 +8871,12 @@ const liveTranscription = createLiveTranscription({
 // otherwise or when the host fails.
 async function transcribeDictationAudio(audioBuffer, contentType, options = {}) {
   const client = sharedInferenceClient
-  if (client?.isAvailable?.()) {
+  if (usableInferenceHost()) {
     try {
       const local = runtimeConfig?.stt?.local || {}
       const result = await client.transcribe(audioBuffer, contentType, {
         language: String(local.language || ''),
+        languageHint: String(options?.languageHint || ''),
         initialPrompt: String(local.initialPrompt || ''),
         signal: options?.signal,
         timeoutMs: Number(runtimeConfig?.stt?.timeoutMs) || 120000
@@ -9034,6 +9219,7 @@ if (!shouldExitEarly) {
     await scheduleSttWarmup({ notifyReady: true }).catch(() => null)
     await refreshRuntimeState(false)
     await registerHotkey()
+    void maybeAskSpokenLanguages()
 
     refreshTimer = setInterval(() => {
       if (shouldSkipBackgroundRuntimeRefresh()) {

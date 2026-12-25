@@ -17,7 +17,8 @@ Call mode works on macOS from the tray menu.
   top-right corner, on top of the dictating and linked looks.
 - Both tracks are cut into 30 s WAV segments (10 s with call plugins). Each
   segment is transcribed as soon as it closes, with the same speech-to-text
-  as dictation (this device's model or a paired host), then deleted.
+  as dictation (this device's model or a paired host), then deleted unless
+  call audio is kept.
 - **Stop Call Notes** waits for the last segments, writes `transcript.md` in
   the call's folder (`<state dir>/calls/<date_time>/`), copies it to the
   clipboard and opens it, or runs the after-save command when one is set
@@ -30,6 +31,24 @@ Call mode works on macOS from the tray menu.
 - If a recorder fails to start or dies, a notification says which side is no
   longer recorded and the menu item says so. With both gone, the call is
   finished and saved.
+- With several languages ticked under **Languages You Speak**, each segment is
+  written in the one it is spoken in. A segment whose language is unclear, such
+  as a mumbled "ok", keeps the language of the line before it. Paired devices
+  sharing a speech model share this choice too: the latest one applies to both.
+- A side with no speech for 2 minutes from the start, or for 5 minutes after
+  it was last heard, is reported by a notification and in the menu item. The
+  recorders can run fine and pick up nothing: the call is on another device,
+  the wrong mic is selected, or a permission is missing. When the call is
+  saved, the notification names a side that was never heard.
+- The debug log's `call-notes-saved` line has each track's segment counts
+  (`quiet`: under the speech level, `empty`: the model returned nothing,
+  `lines`: transcribed) and the system audio helper's summary.
+- **Call Notes Options > Open Call Notes Folder** opens the folder of saved
+  calls.
+- **Call Notes Options > Keep Call Audio** (`callNotes.keepAudio` in the
+  settings, off by default) keeps each side's audio as `me.m4a` and
+  `them.m4a` in the call's folder. It applies from the next call. If joining
+  the segments fails, they stay there as WAV files.
 - Programs can follow the call live and show cards in a floating panel: see
   [Call Plugins](call-plugins.md).
 - The logic is in `src/call-recorder.mjs`, tested in
