@@ -18,6 +18,11 @@ try
     }
 
     var cancelStatePath = args.Length > 2 ? args[2] : "";
+    if (args.Length > 3 && args[3] == "pause-in-games")
+    {
+        GameFocusWatcher.Start();
+    }
+
     var exitCode = KeyboardHookBridge.Run(registrations, cancelStatePath);
     Environment.ExitCode = exitCode;
 }
@@ -338,6 +343,12 @@ internal static class KeyboardHookBridge
         return isNew;
     }
 
+    /// <summary>
+    /// A focused game gets the keys. A turn already on screen can still be stopped,
+    /// or switching to a game would leave the microphone open.
+    /// </summary>
+    private static bool PausedForGame() => GameFocusWatcher.GameFocused && !_cancelAllowed;
+
     private static bool AnyComboActive()
     {
         foreach (var active in _active)
@@ -489,7 +500,8 @@ internal static class KeyboardHookBridge
                     // Only a new press of the combo's own key sets it off. Releasing Shift
                     // first from a held Ctrl+Shift+Space leaves Ctrl+Space with Space
                     // repeating, which is not a press of the Ctrl+Space shortcut.
-                    var activates = nextActive && !wasActive && isNewPress && vkCode == registration.Definition.Key;
+                    var activates = nextActive && !wasActive && isNewPress && vkCode == registration.Definition.Key
+                        && !PausedForGame();
                     if (activates)
                     {
                         _active[index] = true;

@@ -69,6 +69,8 @@ pnpm check
 
 Use the tray/menu-bar menu to change the shortcut, microphone, STT device/model, volume ducking, and rewrite settings. The default rewrite provider is `none`, so DicTray does not depend on Ollama unless cleanup is enabled.
 
+On Windows the shortcut is paused while a game is focused, so the game gets the keys. DicTray goes by the games Windows itself recognised, and by full-screen windows from the usual game stores. Turn it off with **Pause Shortcut in Games** in the tray menu.
+
 On macOS, grant Accessibility permission so DicTray can control the focused app, and grant Microphone permission when macOS prompts for capture. If paste or the hotkey is blocked, open System Settings > Privacy & Security > Accessibility and enable DicTray.
 
 On GNOME Linux, packaged builds install a product-managed GNOME extension payload and autostart entry on first launch. The extension provides the top-bar control, global shortcut, and fixed dictation overlay.
